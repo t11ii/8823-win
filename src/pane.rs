@@ -66,6 +66,8 @@ pub enum Action {
     Activate(usize),
     Navigate(usize, PathBuf),
     OpenCursor(usize),
+    #[cfg(windows)]
+    OpenWith(PathBuf),
     Preview(PathBuf),
     Up(usize),
     Back(usize),
@@ -830,9 +832,7 @@ impl Pane {
 
     /// Click, selection, open and context-menu handling shared by list rows and gallery tiles.
     fn item_interact(&mut self, ui: &mut egui::Ui, resp: &egui::Response, id: usize, vi: usize, ei: usize, out: &mut Vec<Action>) {
-        let e = &self.entries[ei];
-        let path = e.path.clone();
-        let is_dir = e.is_dir;
+        let is_dir = self.entries[ei].is_dir;
         if resp.clicked() || resp.secondary_clicked() {
             out.push(Action::Activate(id));
             let m = ui.input(|i| i.modifiers);
@@ -875,6 +875,7 @@ impl Pane {
                 out.push(Action::DragOut(id));
             }
         }
+        let path = &self.entries[ei].path;
         if resp.middle_clicked() && is_dir {
             out.push(Action::OpenInNewTab(id, path.clone()));
         }
@@ -886,6 +887,10 @@ impl Pane {
             if ui.button("Open\tEnter").clicked() {
                 out.push(Action::OpenCursor(id));
             }
+            #[cfg(windows)]
+            if !is_dir && ui.button("Open with…").clicked() {
+                out.push(Action::OpenWith(path.clone()));
+            }
             if !is_dir && ui.button(format!("Preview\t{}", k("Ctrl+I"))).clicked() {
                 out.push(Action::Preview(path.clone()));
             }
@@ -895,7 +900,7 @@ impl Pane {
             if is_dir && ui.button("Open in other pane").clicked() {
                 out.push(Action::OpenInOther(id));
             }
-            if is_dir && ui.button(favorite_label(ui, &path, false)).clicked() {
+            if is_dir && ui.button(favorite_label(ui, path, false)).clicked() {
                 out.push(Action::ToggleFavorite(path.clone()));
             }
             ui.separator();
@@ -1069,6 +1074,69 @@ impl Columns {
         let size = take(w.size);
         let date = take(w.date);
         Columns { name, folder, ext, size, date }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn open_with_requires_a_click_on_the_target_files_menu_item() {
+    use egui::{epaint::ClippedShape, Event, Modifiers, PointerButton, Pos2};
+
+    fn label_center(shapes: &[ClippedShape], label: &str) -> Option<Pos2> {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        })
+    }
+
+    fn click(pos: Pos2, button: PointerButton) -> Vec<Event> {
+        let press = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        vec![Event::PointerMoved(pos), press(true), press(false)]
+    }
+
+    for gallery in [false, true] {
+        for target in ["資料", "研究 メモ.txt"] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let mut pane = Pane::new(PathBuf::from("menuTest"));
+            let file_path = pane.path.join("研究 メモ.txt");
+            let file = Entry::new(file_path.clone(), "研究 メモ.txt".into(), None, None);
+            let mut folder = Entry::new(pane.path.join("資料"), "資料".into(), None, None);
+            folder.is_dir = true;
+            pane.set_entries(vec![folder, file], (SortKey::Name, true), false);
+            pane.selected.extend([0, 1]); // The cursor stays on the folder, even when the file is right-clicked.
+            pane.gallery = gallery;
+            let mut thumbs = Thumbs::new();
+            let mut draw = |events, actions: &mut Vec<Action>| {
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 650.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| pane.ui(ui, 0, true, false, &mut thumbs, actions));
+                output.textures_delta.clear();
+                output.shapes
+            };
+
+            let mut actions = Vec::new();
+            let list = draw(vec![], &mut actions);
+            let item = label_center(&list, target).expect("visible file or folder");
+            draw(click(item, PointerButton::Secondary), &mut actions);
+            let menu = draw(vec![], &mut actions);
+            assert!(label_center(&menu, "Open\tEnter").is_some());
+            let command = label_center(&menu, "Open with…");
+            if target == "資料" {
+                assert!(command.is_none());
+                continue;
+            }
+
+            let command = command.expect("file offers Open with…");
+            draw(vec![Event::PointerMoved(command)], &mut actions);
+            assert!(actions.iter().all(|a| matches!(a, Action::Activate(_))));
+            actions.clear();
+            draw(click(command, PointerButton::Primary), &mut actions);
+            assert!(matches!(actions.as_slice(), [Action::OpenWith(path)] if path == &file_path));
+        }
     }
 }
 

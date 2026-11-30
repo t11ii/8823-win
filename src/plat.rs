@@ -147,6 +147,33 @@ fn earlier_shell_launches_preserve_drive_roots_and_unc_folders() {
     assert_eq!(windows_shell_folder(r"relative\.".into()), None);
 }
 
+/// Let the user choose an app for this file when they select Open with… in its menu.
+#[cfg(windows)]
+pub fn open_with(frame: &eframe::Frame, path: &Path) -> windows::core::Result<()> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::core::{HRESULT, HSTRING};
+    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, E_ABORT};
+    use windows_sys::Win32::UI::Shell::{OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
+
+    let owner = match frame.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as _,
+        _ => std::ptr::null_mut(),
+    };
+    let file = HSTRING::from(std::path::absolute(path)?.as_path());
+    let info = OPENASINFO {
+        pcszFile: file.as_ptr(),
+        pcszClass: std::ptr::null(),
+        oaifInFlags: OAIF_EXEC,
+    };
+    // winit initializes OLE on the window thread for drag-and-drop. The file and
+    // owner window stay alive until this modal call returns.
+    let result = HRESULT(unsafe { SHOpenWithDialog(owner, &info) });
+    if result == HRESULT::from_win32(ERROR_CANCELLED) || result.0 == E_ABORT {
+        return Ok(());
+    }
+    result.ok()
+}
+
 /// Show the item selected in Explorer / Finder.
 pub fn reveal(path: &Path) {
     #[cfg(windows)]
