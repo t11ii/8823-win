@@ -11,6 +11,7 @@ A fast, keyboard-driven file manager for Windows and macOS, written in Rust, wit
 - Change the display scale from the percentage in the status bar. Use `Ctrl+-` to fit more items on screen and `Ctrl+0` to reset. The scale is saved between launches.
 - List or gallery view (`Ctrl+G`) with image thumbnails (PNG, JPEG, GIF, BMP, WebP, ICO, TIFF) decoded in the background.
 - File preview (`Ctrl+I` or the file's context menu) for images, UTF-8 and BOM-marked UTF-16 text, and the first page of a PDF. Previews load on demand in the background. Text shows up to 64 KiB, and images and PDFs up to 80 MiB are rendered at up to 1280 pixels on the long side.
+- On Windows, right-click a file and choose **Open with…** to open it in another app. Windows looks up available apps when you choose the command.
 - Dark and light themes that follow the system setting (`THEME_8823=light|dark` forces one).
 - Type to filter: just start typing in the list (Japanese IME included); ↑↓ pick, Enter opens, Esc clears. Can be turned off in the status bar.
 - Resizable columns: drag a header border; double-click a border to reset.

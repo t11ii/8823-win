@@ -637,7 +637,7 @@ impl App {
         }
     }
 
-    fn apply(&mut self, a: Action) {
+    fn apply(&mut self, a: Action, frame: &eframe::Frame) {
         let sh = self.show_hidden;
         match a {
             Action::Activate(p) => self.active = p,
@@ -648,6 +648,12 @@ impl App {
                     self.navigate(p, e.path, true);
                 } else if let Err(err) = open::that_detached(&e.path) {
                     self.status = format!("Could not open {}: {err}", e.name);
+                }
+            }
+            #[cfg(windows)]
+            Action::OpenWith(path) => {
+                if let Err(err) = crate::plat::open_with(frame, &path) {
+                    self.status = format!("Could not open {}: {err}", path.display());
                 }
             }
             Action::Preview(path) => {
@@ -663,7 +669,7 @@ impl App {
             Action::Up(p) => {
                 let pane = self.panes[p].pane_mut();
                 if pane.search.is_some() {
-                    self.apply(Action::CloseSearch(p));
+                    self.apply(Action::CloseSearch(p), frame);
                     return;
                 }
                 if let Some(parent) = pane.path.parent().map(|x| x.to_path_buf()) {
@@ -763,8 +769,7 @@ impl App {
                 self.dialog = Some(Dialog::NewFolder { pane: p, name: "新しいフォルダー".into(), focus: true });
             }
             Action::OpenInNewTab(p, path) => self.new_tab(p, path),
-            // Needs the window; handled in `ui` (start_drag_out).
-            Action::DragOut(_) => {}
+            Action::DragOut(p) => self.start_drag_out(frame, p),
             Action::ToggleFavorite(path) => {
                 if self.is_favorite(&path) {
                     self.remove_favorite(&path);
@@ -1310,10 +1315,7 @@ impl eframe::App for App {
 
         self.dialogs(&ctx);
         for a in actions {
-            match a {
-                Action::DragOut(p) => self.start_drag_out(frame, p),
-                a => self.apply(a),
-            }
+            self.apply(a, frame);
         }
         if self.drag_out.is_some() {
             self.drag_out_tick(&ctx);
@@ -1654,7 +1656,7 @@ mod tests {
         let stale_req = app.next_req;
         app.next_req += 1;
         app.preview_running = true;
-        app.apply(Action::Preview(PathBuf::from("newPreview.txt")));
+        app.apply(Action::Preview(PathBuf::from("newPreview.txt")), &eframe::Frame::_new_kittest());
         let num_textures = ctx.tex_manager().read().num_allocated();
         app.tx.send(Msg::PreviewReady {
             req: stale_req,
