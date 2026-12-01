@@ -59,6 +59,13 @@ pub struct Pane {
     pub gallery: bool,
     /// Items per visual row: 1 in the list, the column count in the gallery.
     pub per_row: usize,
+    /// The window shows a second pane, so items can be sent there. Set by the app.
+    pub has_other: bool,
+    /// Where the pointer is while it drags files over the window. Set by the app.
+    pub drag_pos: Option<egui::Pos2>,
+    /// The folder under that pointer, a place to drop the files, and where it is drawn:
+    /// a folder in the list or a part of the address bar. Found anew each time the pane is drawn.
+    pub drop_at: Option<(PathBuf, Rect)>,
 }
 
 /// Things a pane asks the app to do; applied after the frame's UI is built.
@@ -75,7 +82,11 @@ pub enum Action {
     Refresh(usize),
     Copy(usize),
     Cut(usize),
-    Paste(usize),
+    /// Paste the files on the clipboard into the pane's folder. `true`: move them even if
+    /// they were copied, not cut (⌥⌘V on the Mac, as in Finder).
+    Paste(usize, bool),
+    /// Take the latest file operation back.
+    Undo,
     Delete(usize, bool),
     StartRename(usize),
     CommitRename(usize, PathBuf, String),
@@ -88,8 +99,11 @@ pub enum Action {
     OpenInNewTab(usize, PathBuf),
     /// Add the folder to the sidebar favourites, or remove it if it is already there.
     ToggleFavorite(PathBuf),
-    /// The pointer dragged the pane's selection; hand it to the OS so it can leave the window.
-    DragOut(usize),
+    /// The pointer is dragging the pane's selection: onto a folder, a tab or the other pane,
+    /// or out of the window.
+    Drag(usize),
+    /// Copy the pane's selection into the folder of the other pane, or move it there (`true`).
+    ToOther(usize, bool),
 }
 
 /// Where the app publishes the favourite folders (egui temp data), so menus here can say Add or Remove.
@@ -141,6 +155,9 @@ impl Pane {
             filter_cursor_to_end: false,
             gallery: false,
             per_row: 1,
+            has_other: false,
+            drag_pos: None,
+            drop_at: None,
         }
     }
 
@@ -288,12 +305,12 @@ impl Pane {
                 match e {
                     egui::Event::Key { key, pressed: true, repeat, modifiers, .. } =>
                         keys.push((*key, *repeat, *modifiers)),
-                    // egui-winit turns ⌘/Ctrl+C/X/V (and Shift+Del, Ctrl/Shift+Ins on Windows)
-                    // into clipboard events instead of key events.
+                    // ⌘/Ctrl+C/X/V (and Shift+Del, Ctrl/Shift+Ins on Windows) arrive as
+                    // clipboard events instead of key events (see `clip.rs`).
                     egui::Event::Copy => out.push(Action::Copy(id)),
                     egui::Event::Cut if i.modifiers.shift && !i.modifiers.command => out.push(Action::Delete(id, true)),
                     egui::Event::Cut => out.push(Action::Cut(id)),
-                    egui::Event::Paste(_) | egui::Event::PasteImage(_) => out.push(Action::Paste(id)),
+                    egui::Event::Paste(_) | egui::Event::PasteImage(_) => out.push(Action::Paste(id, false)),
                     _ => {}
                 }
             }
@@ -329,6 +346,10 @@ impl Pane {
                     }
                     Key::C if cmd && m.alt => {
                         out.push(Action::CopyPath(id));
+                        true
+                    }
+                    Key::V if cmd && m.alt => {
+                        out.push(Action::Paste(id, true));
                         true
                     }
                     _ => false,
@@ -369,10 +390,12 @@ impl Pane {
                 Key::C if m.command && m.shift => out.push(Action::CopyPath(id)),
                 Key::C if m.command => out.push(Action::Copy(id)),
                 Key::X if m.command => out.push(Action::Cut(id)),
-                Key::V if m.command => out.push(Action::Paste(id)),
+                Key::V if m.command => out.push(Action::Paste(id, false)),
+                Key::Z if m.command && !m.shift => out.push(Action::Undo),
                 Key::N if m.command && m.shift => out.push(Action::NewFolder(id)),
                 Key::F2 => out.push(Action::StartRename(id)),
                 Key::F5 => out.push(Action::Refresh(id)),
+                Key::F6 => out.push(Action::ToOther(id, !m.shift)),
                 Key::Delete => out.push(Action::Delete(id, m.shift)),
                 Key::L if m.command => self.path_edit = Some(self.path.display().to_string()),
                 Key::F if m.command && !m.shift => self.focus_filter = true,
@@ -399,6 +422,7 @@ impl Pane {
         thumbs: &mut Thumbs,
         out: &mut Vec<Action>,
     ) {
+        self.drop_at = None;
         self.header_ui(ui, id, show_hidden, out);
         ui.add_space(2.0);
         if self.gallery {
@@ -446,7 +470,10 @@ impl Pane {
         }
         bg.context_menu(|ui| {
             if ui.button(format!("Paste\t{}", k("Ctrl+V"))).clicked() {
-                out.push(Action::Paste(id));
+                out.push(Action::Paste(id, false));
+            }
+            if ui.button(format!("Undo\t{}", k("Ctrl+Z"))).clicked() {
+                out.push(Action::Undo);
             }
             if ui.button(format!("New folder\t{}", k("Ctrl+Shift+N"))).clicked() {
                 out.push(Action::NewFolder(id));
@@ -561,6 +588,10 @@ impl Pane {
                                 let r = ui.add(egui::Button::new(text).frame(false));
                                 if r.clicked() {
                                     out.push(Action::Navigate(id, p.to_path_buf()));
+                                }
+                                // Dragged files can be dropped on a folder of the path.
+                                if self.drag_pos.is_some_and(|pos| r.rect.contains(pos) && inner.contains(pos)) {
+                                    self.drop_at = Some((p.to_path_buf(), r.rect.expand2(vec2(3.0, 1.0)).intersect(bar)));
                                 }
                             }
                         });
@@ -833,6 +864,10 @@ impl Pane {
     /// Click, selection, open and context-menu handling shared by list rows and gallery tiles.
     fn item_interact(&mut self, ui: &mut egui::Ui, resp: &egui::Response, id: usize, vi: usize, ei: usize, out: &mut Vec<Action>) {
         let is_dir = self.entries[ei].is_dir;
+        // Dragged files can be dropped on a folder.
+        if is_dir && self.drag_pos.is_some_and(|pos| resp.rect.contains(pos) && ui.clip_rect().contains(pos)) {
+            self.drop_at = Some((self.entries[ei].path.clone(), resp.rect.intersect(ui.clip_rect())));
+        }
         if resp.clicked() || resp.secondary_clicked() {
             out.push(Action::Activate(id));
             let m = ui.input(|i| i.modifiers);
@@ -872,7 +907,7 @@ impl Pane {
                     self.anchor = vi;
                 }
                 out.push(Action::Activate(id));
-                out.push(Action::DragOut(id));
+                out.push(Action::Drag(id));
             }
         }
         let path = &self.entries[ei].path;
@@ -911,7 +946,15 @@ impl Pane {
                 out.push(Action::Cut(id));
             }
             if ui.button(format!("Paste\t{}", k("Ctrl+V"))).clicked() {
-                out.push(Action::Paste(id));
+                out.push(Action::Paste(id, false));
+            }
+            if self.has_other {
+                if ui.button(format!("Copy to other pane\t{}", k("Shift+F6"))).clicked() {
+                    out.push(Action::ToOther(id, false));
+                }
+                if ui.button("Move to other pane\tF6").clicked() {
+                    out.push(Action::ToOther(id, true));
+                }
             }
             ui.separator();
             if ui.button("Rename\tF2").clicked() {

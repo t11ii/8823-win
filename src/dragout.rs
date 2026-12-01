@@ -45,10 +45,10 @@ mod win {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
+    use crate::clip::win::hdrop;
     use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, POINT, S_OK};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
-    use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleInitialize};
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFindLastID, ILFree, SHCreateDataObject, SHDoDragDrop};
@@ -140,29 +140,6 @@ mod win {
             let lparam = ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize;
             PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
             true
-        }
-    }
-
-    /// A CF_HDROP block: DROPFILES header, then NUL-separated wide paths, then a final NUL.
-    unsafe fn hdrop(paths: &[PathBuf]) -> Option<HGLOBAL> {
-        const HEADER: usize = 20; // DROPFILES: pFiles u32, pt POINT, fNC BOOL, fWide BOOL
-        let mut list: Vec<u16> = paths.iter().flat_map(|p| wide(p)).collect();
-        list.push(0);
-        unsafe {
-            let h = GlobalAlloc(GHND, HEADER + list.len() * 2);
-            if h.is_null() {
-                return None;
-            }
-            let base = GlobalLock(h) as *mut u8;
-            if base.is_null() {
-                GlobalFree(h);
-                return None;
-            }
-            (base as *mut u32).write_unaligned(HEADER as u32);
-            (base.add(16) as *mut i32).write_unaligned(1);
-            std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, base.add(HEADER), list.len() * 2);
-            GlobalUnlock(h);
-            Some(h)
         }
     }
 }
