@@ -8,6 +8,8 @@ A fast, keyboard-driven file manager for Windows and macOS, written in Rust, wit
 - Tabs (`Ctrl+T` / `Ctrl+W`, `Ctrl+Tab`, `Ctrl+1…9`, middle-click or `Ctrl+Enter` a folder to open it in a new tab). Drag tabs to reorder; show the tab strip on top or down the left side.
 - Single or dual pane, side by side or top/bottom, switched from the toolbar icons (`Ctrl+\` toggles; Tab switches pane).
 - In dual-pane view, each pane has its own tab strip. Tab shortcuts act on the focused pane.
+- Drag files onto a folder to move them there: a folder in the list, a tab, a place in the sidebar, a part of the address bar, or the other pane as a whole. As in Explorer and Finder, files are copied instead when the folder is on another drive; hold `Ctrl` to copy or `Shift` to move (`⌥` and `⌘` on macOS). `Esc` cancels a drag. Dragged out of the window, files go to other apps.
+- In dual-pane view, `F6` moves the selection to the other pane and `Shift+F6` copies it. A tab dragged onto the other pane joins that pane's strip, at the marked place.
 - Change the display scale from the percentage in the status bar. Use `Ctrl+-` to fit more items on screen and `Ctrl+0` to reset. The scale is saved between launches.
 - List or gallery view (`Ctrl+G`) with image thumbnails (PNG, JPEG, GIF, BMP, WebP, ICO, TIFF) decoded in the background.
 - File preview (`Ctrl+I` or the file's context menu) for images, UTF-8 and BOM-marked UTF-16 text, and the first page of a PDF. Previews load on demand in the background. Text shows up to 64 KiB, and images and PDFs up to 80 MiB are rendered at up to 1280 pixels on the long side.
@@ -20,7 +22,11 @@ A fast, keyboard-driven file manager for Windows and macOS, written in Rust, wit
 - Bundled UI font **8823 Gothic**: JetBrains Mono (Latin) and BIZ UDゴシック (Japanese) share one baseline. A full-width Japanese character uses two half-width cells, so mixed names stay aligned. Both fonts use SIL OFL 1.1 (`assets/fonts/OFL.txt`) and are merged by `tools/build_font.py`. The system Japanese font (Yu Gothic UI / Hiragino) serves as a fallback. To choose another font, set `FONT_8823`.
 - macOS file names stored in decomposed form (NFD, e.g. ガ as カ + ゛) are shown composed, and match searches typed in normal (NFC) form.
 - IME input (日本語入力) works in every text field: rename, filter, search, path bar.
-- Copy / cut / paste, rename in place (F2), new folder, Recycle Bin delete, permanent delete with confirmation, drag files in from Explorer.
+- Copy / cut / paste through the system clipboard: files copied or cut here can be pasted in Explorer or Finder, and the other way round. On macOS, `⌥⌘V` moves the copied files, as in Finder.
+- When a name is already taken where files are going, 8823 asks first: replace (the old item goes to the Recycle Bin or Trash), skip, or keep both.
+- Undo with `Ctrl+Z`: the last copy, move, rename, new folder, or move to the Recycle Bin or Trash is taken back, up to 50 steps. Nothing is overwritten on the way back. On macOS an item comes back out of the Trash only if it kept its name there; if the Trash already held one of that name, use Put Back in Finder.
+- A copy or move that takes a while shows a Stop button in the status bar. It stops after the file in progress and leaves no half-copied item behind.
+- Rename in place (F2), new folder, Recycle Bin delete, permanent delete with confirmation, drag files in from Explorer.
 - Favorites in the sidebar: add any folder with the `+` next to FAVORITES, with `Ctrl+D`, or from the right-click menu. Drag to reorder, right-click to remove. They are kept in a plain text file, `favorites.txt`, under `%APPDATA%\8823` (Windows) or `~/Library/Application Support/8823` (macOS); set `CONFIG_8823` to use another folder.
 - Go-to palette (`Ctrl+P`) over favorites, recent folders and drives.
 - Press `F1` for every shortcut.
@@ -70,7 +76,7 @@ GitHub Actions (`.github/workflows/build.yml`) builds `8823-win.zip` (containing
 
 ## macOS differences
 
-- Shortcuts use ⌘ wherever Windows uses Ctrl, plus Finder conventions: ⌘⌫ Trash, ⌥⌘⌫ delete permanently, ⌘↑ parent, ⌘↓ / ⌘O open, ⌘[ ⌘] back/forward, ⇧⌘G go to folder, ⇧⌘. hidden files, ⌥⌘C copy path.
+- Shortcuts use ⌘ wherever Windows uses Ctrl, plus Finder conventions: ⌘⌫ Trash, ⌥⌘⌫ delete permanently, ⌘↑ parent, ⌘↓ / ⌘O open, ⌘[ ⌘] back/forward, ⇧⌘G go to folder, ⇧⌘. hidden files, ⌥⌘C copy path, ⌥⌘V paste and move.
 - Both Ctrl+I and ⌘I toggle file preview.
 - Sidebar lists `/Volumes` (external disks, DMGs, network shares), iCloud Drive and `~/Library/CloudStorage` (Dropbox, Google Drive, OneDrive…).
 - Files flagged hidden with `chflags hidden` are treated as hidden, like dotfiles.
@@ -88,7 +94,9 @@ GitHub Actions (`.github/workflows/build.yml`) builds `8823-win.zip` (containing
 | Ctrl+F / Ctrl+Shift+F | Filter / search subfolders |
 | Ctrl+P / Ctrl+L | Go to folder / edit path |
 | Ctrl+D | Add the selected folder (or this folder) to Favorites |
-| Ctrl+C X V | Copy, cut, paste |
+| Ctrl+C X V | Copy, cut, paste (shared with Explorer and other apps) |
+| Ctrl+Z | Undo the last file operation |
+| F6 / Shift+F6 | Move / copy the selection to the other pane |
 | Ctrl+Shift+C | Copy full path |
 | F2 | Rename |
 | Delete / Shift+Delete | Recycle Bin / delete permanently |

@@ -71,6 +71,8 @@ pub fn keys(s: &str) -> String {
 }
 
 pub fn help() -> Vec<(String, String)> {
+    let clipboard = format!("Copy / cut / paste files, also to and from {FILE_BROWSER} and other apps");
+    let undo = format!("Undo the last copy, move, rename, new folder or move to the {TRASH}");
     let mut v: Vec<(&str, &str)> = vec![
         ("↑ ↓ PgUp PgDn Home End", "Move (Shift extends selection)"),
         ("Enter / double-click", "Open folder or file"),
@@ -92,7 +94,8 @@ pub fn help() -> Vec<(String, String)> {
         ("Ctrl+P", "Go to folder"),
         ("Ctrl+D", "Add folder to Favorites (right-click a favorite to remove, drag to reorder)"),
         ("Ctrl+L", "Edit path"),
-        ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste"),
+        ("Ctrl+C / Ctrl+X / Ctrl+V", &clipboard),
+        ("Ctrl+Z", &undo),
         ("F2", "Rename"),
         ("Ctrl+Shift+N", "New folder"),
         ("Ctrl+T / Ctrl+W", "New tab / close tab in the active pane"),
@@ -104,12 +107,23 @@ pub fn help() -> Vec<(String, String)> {
         ("Ctrl+- / Ctrl+0", "Make the display smaller / reset display scale"),
         ("Ctrl+\\", "Toggle dual pane"),
         ("Tab", "Switch pane"),
+        ("F6 / Shift+F6", "Move / copy the selection to the other pane"),
+        (
+            "Drag files",
+            if cfg!(target_os = "macos") {
+                "Onto a folder, a tab, a sidebar place or the other pane: move them there (⌥ copies, Esc cancels)"
+            } else {
+                "Onto a folder, a tab, a sidebar place or the other pane: move them there (Ctrl copies, Esc cancels)"
+            },
+        ),
+        ("Drag a tab", "To the other pane: move it there"),
         ("F5", "Refresh"),
         ("Esc", "Clear filter / close search"),
     ]);
     if cfg!(target_os = "macos") {
         v.extend([
             ("Ctrl+Shift+G", "Go to folder"),
+            ("Ctrl+Alt+V", "Paste and move: the copied files are moved here"),
             ("Ctrl+Alt+C / Ctrl+Shift+C", "Copy full path"),
             ("Ctrl+Backspace", "Move to Trash"),
             ("Ctrl+Alt+Backspace", "Delete permanently"),

@@ -12,12 +12,19 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 enum Dialog {
     NewFolder { pane: usize, name: String, focus: bool },
     ConfirmDelete { paths: Vec<PathBuf> },
+    /// Names are taken in the folder the items of `job` should go to.
+    Clash { job: fsx::Transfer, names: Vec<String> },
     Search { pane: usize, query: String, focus: bool },
     Palette { text: String, sel: usize, focus: bool },
     Errors(Vec<String>),
     Preview(Preview),
     Help,
 }
+
+/// How many file operations back Ctrl+Z reaches.
+const UNDO_STEPS: usize = 50;
+/// How long a file operation runs before it gets a Stop button.
+const STOP_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
 struct Tab {
     /// Stable identity, so a tab can be dragged while its position changes.
@@ -66,9 +73,17 @@ pub struct App {
     rx: Receiver<Msg>,
     ctx: egui::Context,
     next_req: u64,
-    clipboard: Option<(Vec<PathBuf>, bool)>,
+    /// What this app last put on the clipboard, for the status bar.
+    copied: Option<Copied>,
     status: String,
-    busy: bool,
+    /// File operations running in the background.
+    ops: usize,
+    /// When the first of them started: one that takes a while gets a Stop button.
+    ops_since: std::time::Instant,
+    /// Set to make them stop after the file they are at.
+    stop: Arc<AtomicBool>,
+    /// Finished file operations that can be taken back, the latest last.
+    undo: Vec<fsx::Undo>,
     dialog: Option<Dialog>,
     preview_running: bool,
     recent: Vec<PathBuf>,
@@ -82,12 +97,97 @@ pub struct App {
     pacer: crate::pace::Pacer,
     /// The last drag of files out of the window (see `dragout.rs`).
     drag_out: Option<DragOut>,
+    /// Where each pane was last drawn (the second one only in dual-pane view).
+    pane_rects: [egui::Rect; 2],
+    /// Files being dragged inside the window.
+    file_drag: Option<FileDrag>,
+    /// Folders drawn in this frame that dragged files can be dropped on, and where: folders
+    /// in the lists, tabs, sidebar places, parts of the address bars. Later ones lie on top.
+    drop_zones: Vec<(egui::Rect, PathBuf)>,
+    /// A tab being dragged in dual-pane view.
+    tab_drag: Option<TabDrag>,
+    /// Tab was pressed, and taken out of the input before egui saw it (`raw_input_hook`).
+    tab_pressed: bool,
+}
+
+struct Copied {
+    count: usize,
+    cut: bool,
+    /// The clipboard as it was right after; once it changes, it no longer holds this.
+    generation: u64,
 }
 
 struct DragOut {
     paths: Vec<PathBuf>,
     /// When egui saw the mouse button released after the drag; None while it is still going.
     released: Option<std::time::Instant>,
+}
+
+/// A pane's selection, dragged inside the window. Released over a folder (one in a list, a
+/// tab, a place in the sidebar, a part of an address bar, or the other pane as a whole), the
+/// files move or are copied there. If the pointer leaves the window instead, the drag is
+/// handed to the OS (`DragOut`) and can end in another app.
+struct FileDrag {
+    paths: Vec<PathBuf>,
+    /// False once the drag was cancelled or handed to the OS; it then only waits for the release.
+    live: bool,
+    /// What the file system says about the folder under the pointer, asked once per folder.
+    dest: Option<DropDest>,
+}
+
+struct DropDest {
+    folder: PathBuf,
+    same_volume: bool,
+    /// Every dragged file is already in the folder.
+    holds_all: bool,
+    /// The folder is one of the dragged items, or inside one.
+    inside: bool,
+}
+
+/// What releasing dragged files over a folder does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OnDrop {
+    Copy,
+    Move,
+    /// The files are in that folder already.
+    Nothing,
+    /// They cannot go there: a folder into itself, or onto search results.
+    Refused,
+}
+
+impl FileDrag {
+    fn drop_on(&mut self, folder: &Path, m: egui::Modifiers) -> OnDrop {
+        if self.dest.as_ref().is_none_or(|d| d.folder != folder) {
+            self.dest = Some(DropDest {
+                folder: folder.to_path_buf(),
+                same_volume: self.paths.first().is_some_and(|p| fsx::same_volume(p, folder)),
+                holds_all: self.paths.iter().all(|p| p.parent() == Some(folder)),
+                inside: self.paths.iter().any(|p| folder.starts_with(p)),
+            });
+        }
+        let dest = self.dest.as_ref().unwrap();
+        // As in Explorer and Finder: move within a volume, copy to another one, unless a key
+        // says otherwise (Ctrl copies and Shift moves on Windows, ⌥ and ⌘ on the Mac).
+        let (copy_key, move_key) = if cfg!(target_os = "macos") { (m.alt, m.command) } else { (m.command, m.shift) };
+        let copy = copy_key || (!move_key && !dest.same_volume);
+        match (dest.inside, copy, dest.holds_all) {
+            (true, ..) => OnDrop::Refused,
+            (false, true, _) => OnDrop::Copy,
+            (false, false, true) => OnDrop::Nothing,
+            (false, false, false) => OnDrop::Move,
+        }
+    }
+}
+
+/// A tab dragged in dual-pane view. Over the other pane it shows where it would go, and
+/// moves there when released. Inside its own strip it is reordered right away.
+struct TabDrag {
+    from: usize,
+    id: u64,
+    /// False once the drag was cancelled; it then only waits for the release.
+    live: bool,
+    /// Where in the other pane's strip the tab would go. That pane sets it while it is drawn.
+    drop: Option<usize>,
 }
 
 impl App {
@@ -121,9 +221,12 @@ impl App {
             rx,
             ctx: cc.egui_ctx.clone(),
             next_req: 1,
-            clipboard: None,
+            copied: None,
             status: String::new(),
-            busy: false,
+            ops: 0,
+            ops_since: std::time::Instant::now(),
+            stop: Arc::default(),
+            undo: Vec::new(),
             dialog: None,
             preview_running: false,
             recent: Vec::new(),
@@ -133,6 +236,11 @@ impl App {
             font,
             pacer: crate::pace::Pacer::new(),
             drag_out: None,
+            pane_rects: [egui::Rect::NOTHING; 2],
+            file_drag: None,
+            drop_zones: Vec::new(),
+            tab_drag: None,
+            tab_pressed: false,
         };
         if app.font.is_none() {
             app.status = "No Japanese font found; set FONT_8823 to a .ttf/.ttc path".into();
@@ -264,9 +372,11 @@ impl App {
         }
     }
 
-    /// Find the tab that started the listing or search.
+    /// Find the tab that started the listing or search. It was in `pane` then, and may have
+    /// been dragged to the other one since.
     fn pane_for(&mut self, pane: usize, req: u64) -> Option<&mut Pane> {
-        self.panes[pane].tabs
+        let stayed = self.panes[pane].tabs.iter().any(|tab| tab.pane.req == req);
+        self.panes[if stayed { pane } else { 1 - pane }].tabs
             .iter_mut()
             .map(|tab| &mut tab.pane)
             .find(|p| p.req == req)
@@ -278,6 +388,36 @@ impl App {
         let tab = group.tabs.remove(from);
         group.tabs.insert(to, tab);
         group.selected = group.tabs.iter().position(|tab| tab.id == selected_id).unwrap();
+    }
+
+    /// Move a tab to the other pane, to `index` in its strip, and show it there.
+    fn send_tab(&mut self, from: usize, id: u64, index: usize) {
+        let to = 1 - from;
+        let Some(i) = self.panes[from].tabs.iter().position(|tab| tab.id == id) else { return };
+        let group = &self.panes[from];
+        if group.tabs.len() == 1 {
+            // A pane always has a tab: its last one leaves a new tab on the same folder behind.
+            self.new_tab(from, group.pane().path.clone());
+        } else if i == group.selected {
+            self.switch_tab(from, if i + 1 < group.tabs.len() { i + 1 } else { i - 1 });
+        }
+        let group = &mut self.panes[from];
+        let mut tab = group.tabs.remove(i);
+        if i < group.selected {
+            group.selected -= 1;
+        }
+        // The list is drawn under another id in the other pane; scroll it back to where it was.
+        tab.pane.scroll_to_cursor = true;
+        let group = &mut self.panes[to];
+        let index = index.min(group.tabs.len());
+        group.tabs.insert(index, tab);
+        group.selected = index;
+        group.scroll_to_selected = true;
+        self.active = to;
+        // The folder may have changed while the tab was in the background.
+        if group.pane().search.is_none() {
+            self.load(to);
+        }
     }
 
     /// The tab strip: along the top (`vertical == false`) or stacked in a left column.
@@ -376,9 +516,50 @@ impl App {
             body(ui);
         }
 
+        // Dragged files can be dropped on a tab, into its folder.
+        if self.file_drag.as_ref().is_some_and(|d| d.live) {
+            let visible = ui.clip_rect();
+            for (rect, tab) in rects.iter().zip(&self.panes[p].tabs) {
+                if tab.pane.search.is_none() && visible.intersects(*rect) {
+                    self.drop_zones.push((rect.intersect(visible), tab.pane.path.clone()));
+                }
+            }
+        }
+
+        let pos = ui.ctx().pointer_interact_pos();
+        let along = |p: egui::Pos2| if vertical { p.y } else { p.x };
+        let over_pane = |p: usize| pos.is_some_and(|pos| self.pane_rects[p].contains(pos));
+        // With two panes, the drag can also end on the other one (see `TabDrag`).
+        if let Some(i) = dragging
+            && self.dual
+            && self.tab_drag.is_none()
+            && ui.input(|i| i.pointer.primary_down())
+        {
+            self.tab_drag = Some(TabDrag { from: p, id: self.panes[p].tabs[i].id, live: true, drop: None });
+        }
+        // A tab of the other pane is over this one: mark the place it would take in the strip,
+        // or the end of the strip when it is over the file list.
+        if over_pane(p)
+            && let Some(pos) = pos
+            && let Some(drag) = self.tab_drag.as_mut().filter(|d| d.live && d.from != p)
+        {
+            let on_strip = if vertical { rects[0].x_range().contains(pos.x) } else { rects[0].y_range().contains(pos.y) };
+            let index = if on_strip { rects.iter().filter(|r| along(r.center()) < along(pos)).count() } else { rects.len() };
+            drag.drop = Some(index);
+            let at = if index == 0 { along(rects[0].min) + 1.0 } else { along(rects[index - 1].max) + 1.0 };
+            let (a, b) = if vertical {
+                (egui::pos2(rects[0].left() + 4.0, at), egui::pos2(rects[0].right() - 4.0, at))
+            } else {
+                (egui::pos2(at, rects[0].top() + 4.0), egui::pos2(at, rects[0].bottom() - 4.0))
+            };
+            ui.painter().line_segment([a, b], egui::Stroke::new(2.0, theme::pal(ui).accent));
+        }
+
         // Drag to reorder: move the dragged tab once the pointer passes a neighbour's middle.
-        if let (Some(i), Some(pos)) = (dragging, ui.ctx().pointer_interact_pos()) {
-            let along = |p: egui::Pos2| if vertical { p.y } else { p.x };
+        // Not while it is over the other pane, where it is about to leave this strip.
+        if let (Some(i), Some(pos)) = (dragging, pos)
+            && !(self.dual && over_pane(1 - p))
+        {
             let mut to = i;
             for (j, r) in rects.iter().enumerate() {
                 if (j > i && along(pos) > along(r.center())) || (j < i && along(pos) < along(r.center()) && to == i) {
@@ -436,12 +617,18 @@ impl App {
     }
 
     fn pane_ui(&mut self, ui: &mut egui::Ui, p: usize, actions: &mut Vec<Action>) {
+        let dragging = self.file_drag.as_ref().is_some_and(|d| d.live);
         let group = &mut self.panes[p];
         let tab = &mut group.tabs[group.selected];
+        tab.pane.has_other = self.dual;
+        tab.pane.drag_pos = if dragging { ui.ctx().pointer_interact_pos() } else { None };
         let scope = egui::Id::unique(("pane-tab", tab.id));
         ui.scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
             tab.pane.ui(ui, p, self.active == p, self.show_hidden, &mut self.thumbs, actions);
         });
+        if let Some((folder, rect)) = tab.pane.drop_at.take() {
+            self.drop_zones.push((rect, folder));
+        }
     }
 
     fn split_pane_ui(&mut self, ui: &mut egui::Ui, p: usize, tabs_vertical: bool, actions: &mut Vec<Action>) {
@@ -449,8 +636,12 @@ impl App {
         if self.panes[p].pane().req == 0 {
             self.load(p);
         }
-        ui.shrink_clip_rect(ui.available_rect_before_wrap().expand(1.0));
-        pane_frame(ui, self.active == p, |ui| {
+        let area = ui.available_rect_before_wrap();
+        self.pane_rects[p] = area;
+        let pos = ui.ctx().pointer_interact_pos();
+        let takes_drop = pos.is_some_and(|pos| area.contains(pos)) && self.tab_drag.as_ref().is_some_and(|d| d.live && d.from != p);
+        ui.shrink_clip_rect(area.expand(1.0));
+        pane_frame(ui, self.active == p, takes_drop, |ui| {
             let width = ui.available_width();
             if tabs_vertical {
                 let pal = theme::pal(ui);
@@ -563,13 +754,24 @@ impl App {
                     self.start_preview();
                 }
                 Msg::OpProgress(s) => self.status = s,
-                Msg::OpDone { summary, errors } => {
-                    self.busy = false;
+                Msg::OpDone { summary, errors, undo } => {
+                    self.ops = self.ops.saturating_sub(1);
                     self.status = if errors.is_empty() { summary } else { format!("{summary}, {} error(s)", errors.len()) };
                     if !errors.is_empty() {
                         self.dialog = Some(Dialog::Errors(errors));
                     }
+                    if let Some(undo) = undo {
+                        self.undo.push(undo);
+                        if self.undo.len() > UNDO_STEPS {
+                            self.undo.remove(0);
+                        }
+                    }
                     self.refresh_all();
+                }
+                Msg::OpClash { job, names } => {
+                    self.ops = self.ops.saturating_sub(1);
+                    self.status.clear();
+                    self.dialog = Some(Dialog::Clash { job, names });
                 }
             }
         }
@@ -604,18 +806,171 @@ impl App {
         fsx::spawn_search(self.bg(), p, req, root, query, cancel);
     }
 
-    /// Hand the pane's selection to the OS as a file drag (see `dragout.rs`). Once per press:
-    /// egui keeps reporting the drag until it sees the button released.
-    fn start_drag_out(&mut self, frame: &eframe::Frame, p: usize) {
-        if self.drag_out.as_ref().is_some_and(|d| d.released.is_none()) {
+    /// A file operation starts on a background thread; `Msg::OpDone` ends it.
+    fn op_started(&mut self) {
+        if self.ops == 0 {
+            self.stop = Arc::default();
+            self.ops_since = std::time::Instant::now();
+        }
+        self.ops += 1;
+        self.status = "Working…".into();
+    }
+
+    /// Copy or move `sources` into the folder `dest`. `on_clash`: what to do about names that
+    /// are taken there. With `None`, the user is asked if there are any.
+    fn transfer(&mut self, sources: Vec<PathBuf>, dest: PathBuf, mv: bool, on_clash: Option<fsx::OnClash>) {
+        self.op_started();
+        fsx::spawn_transfer(self.bg(), fsx::Transfer { sources, dest, mv }, on_clash, self.stop.clone());
+    }
+
+    fn delete(&mut self, paths: Vec<PathBuf>, permanent: bool) {
+        self.op_started();
+        fsx::spawn_delete(self.bg(), paths, permanent, self.stop.clone());
+    }
+
+    /// Take the latest file operation back.
+    fn undo(&mut self) {
+        if self.ops > 0 {
+            self.status = "Still working; undo when that is done".into();
+            return;
+        }
+        let Some(undo) = self.undo.pop() else {
+            self.status = "Nothing to undo".into();
+            return;
+        };
+        self.op_started();
+        fsx::spawn_undo(self.bg(), undo);
+    }
+
+    /// The pane's selection is being dragged. Once per press: egui keeps reporting the drag
+    /// until it sees the button released.
+    fn drag_files(&mut self, p: usize) {
+        if self.file_drag.is_some() || self.drag_out.as_ref().is_some_and(|d| d.released.is_none()) {
             return;
         }
         let paths = self.panes[p].pane().targets();
         if paths.is_empty() {
             return;
         }
+        self.file_drag = Some(FileDrag { paths, live: true, dest: None });
+    }
+
+    /// Hand the files to the OS as a drag that can leave the window (see `dragout.rs`).
+    fn start_drag_out(&mut self, frame: &eframe::Frame, paths: Vec<PathBuf>) {
         crate::dragout::start(frame, &paths);
         self.drag_out = Some(DragOut { paths, released: None });
+    }
+
+    /// The pane under the pointer.
+    fn pane_at(&self, pos: egui::Pos2) -> Option<usize> {
+        (0..2).find(|&p| self.pane_rects[p].contains(pos))
+    }
+
+    /// The folder that files dragged to `pos` would go into, and the part of the window that
+    /// stands for it: the smallest thing drawn there that is a folder, down to the pane.
+    /// `None` for the folder of a pane that shows search results, which are no folder.
+    fn drop_target(&self, pos: egui::Pos2) -> Option<(Option<PathBuf>, egui::Rect)> {
+        if let Some((rect, folder)) = self.drop_zones.iter().rev().find(|(rect, _)| rect.contains(pos)) {
+            return Some((Some(folder.clone()), *rect));
+        }
+        let p = self.pane_at(pos)?;
+        let pane = self.panes[p].pane();
+        Some((pane.search.is_none().then(|| pane.path.clone()), self.pane_rects[p]))
+    }
+
+    /// Each frame of a file drag: drop the files where the button was released, pass the drag
+    /// to the OS once it leaves the window, and show what is carried and where it would go.
+    fn file_drag_tick(&mut self, ui: &egui::Ui, frame: &eframe::Frame) {
+        let Some(drag) = &self.file_drag else { return };
+        let live = drag.live;
+        let (down, pos, modifiers, inside) = ui.input(|i| {
+            // The outermost pixels count as outside. A maximised or full-screen window has
+            // nothing beyond them, yet the taskbar or the Dock may be waiting right there.
+            let inside = i.focused && i.pointer.latest_pos().is_some_and(|p| i.content_rect().shrink(2.0).contains(p));
+            (i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers, inside)
+        });
+        let target = pos.filter(|_| live).and_then(|pos| self.drop_target(pos));
+        let drag = self.file_drag.as_mut().unwrap();
+        let drop = target.as_ref().map(|(folder, _)| match folder {
+            Some(folder) => drag.drop_on(folder, modifiers),
+            None => OnDrop::Refused,
+        });
+        if !down {
+            let drag = self.file_drag.take().unwrap();
+            if let (Some((Some(folder), _)), Some(OnDrop::Copy | OnDrop::Move)) = (target, drop) {
+                self.transfer(drag.paths, folder, drop == Some(OnDrop::Move), None);
+            }
+            return;
+        }
+        if !live {
+            return;
+        }
+        if !inside {
+            drag.live = false;
+            let paths = drag.paths.clone();
+            self.start_drag_out(frame, paths);
+            return;
+        }
+        let what = match drag.paths.as_slice() {
+            [one] => one.file_name().map(crate::text::display_name).unwrap_or_else(|| one.display().to_string()),
+            many => format!("{} items", many.len()),
+        };
+        let to = match &target {
+            Some((Some(folder), _)) => folder.file_name().map(crate::text::display_name).unwrap_or_else(|| folder.display().to_string()),
+            _ => String::new(),
+        };
+        let (text, cursor) = match drop {
+            Some(OnDrop::Copy) => (format!("Copy {what} to {to}"), egui::CursorIcon::Copy),
+            Some(OnDrop::Move) => (format!("Move {what} to {to}"), egui::CursorIcon::Grabbing),
+            Some(OnDrop::Refused) => (what, egui::CursorIcon::NoDrop),
+            Some(OnDrop::Nothing) | None => (what, egui::CursorIcon::Grabbing),
+        };
+        ui.ctx().set_cursor_icon(cursor);
+        if let (Some((_, rect)), Some(OnDrop::Copy | OnDrop::Move)) = (&target, drop) {
+            // Above the lists, below the label that follows the pointer.
+            let pal = theme::pal(ui);
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-target")));
+            let radius = if rect.height() > 60.0 { 8.0 } else { 5.0 };
+            painter.rect_filled(*rect, radius, pal.accent.gamma_multiply(0.08));
+            painter.rect_stroke(*rect, radius, egui::Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
+        }
+        if let Some(pos) = pos {
+            drag_label(ui, pos, &text);
+        }
+    }
+
+    /// Each frame of a tab drag in dual-pane view: move the tab to the other pane when it is
+    /// released there, and show it under the pointer while it is over that pane.
+    fn tab_drag_tick(&mut self, ui: &egui::Ui) {
+        let Some(drag) = &mut self.tab_drag else { return };
+        let drop = drag.drop.take();
+        if !ui.input(|i| i.pointer.primary_down()) {
+            let drag = self.tab_drag.take().unwrap();
+            if let (true, Some(index)) = (drag.live, drop) {
+                self.send_tab(drag.from, drag.id, index);
+            }
+            return;
+        }
+        let id = drag.id;
+        if let (Some(_), Some(pos)) = (drop, ui.ctx().pointer_interact_pos())
+            && let Some(tab) = self.panes[drag.from].tabs.iter().find(|tab| tab.id == id)
+        {
+            let path = &tab.pane.path;
+            let title = path.file_name().map(crate::text::display_name).unwrap_or_else(|| path.display().to_string());
+            drag_label(ui, pos, &title);
+        }
+    }
+
+    /// Esc gives up a drag between panes. The button is still down then; the drag is only
+    /// forgotten when it is released.
+    fn cancel_drags(&mut self, ctx: &egui::Context) {
+        let files = self.file_drag.as_mut().filter(|d| d.live).map(|d| &mut d.live);
+        let tab = self.tab_drag.as_mut().filter(|d| d.live).map(|d| &mut d.live);
+        if (files.is_some() || tab.is_some()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            for live in files.into_iter().chain(tab) {
+                *live = false;
+            }
+        }
     }
 
     /// After a drag out: when the button is up, reload if the target moved files away, and
@@ -700,29 +1055,33 @@ impl App {
             Action::Copy(p) | Action::Cut(p) => {
                 let cut = matches!(a, Action::Cut(_));
                 let t = self.panes[p].pane().targets();
-                if !t.is_empty() {
+                if t.is_empty() {
+                    return;
+                }
+                // The files themselves go on the system clipboard, as from Explorer or Finder.
+                if crate::clip::set_files(&t, cut) {
                     self.status = format!("{} {} item(s)", if cut { "Cut" } else { "Copied" }, t.len());
-                    // Also put the paths on the system clipboard: handy in other apps, and it
-                    // guarantees the next ⌘/Ctrl+V reaches us (egui only reports a paste when
-                    // the system clipboard has content).
-                    let text: Vec<String> = t.iter().map(|x| x.display().to_string()).collect();
-                    self.ctx.copy_text(text.join("\n"));
-                    self.clipboard = Some((t, cut));
+                    self.copied = Some(Copied { count: t.len(), cut, generation: crate::clip::generation() });
+                } else {
+                    self.status = "Could not put the files on the clipboard".into();
                 }
             }
-            Action::Paste(p) => {
+            Action::Paste(p, moving) => {
                 if self.panes[p].pane().search.is_some() {
                     return;
                 }
-                if let Some((src, cut)) = self.clipboard.clone() {
-                    if cut {
-                        self.clipboard = None;
-                    }
-                    self.busy = true;
-                    self.status = "Working…".into();
-                    fsx::spawn_paste(self.bg(), src, self.panes[p].pane().path.clone(), cut);
+                // Whatever is on the clipboard now, from this app or another.
+                let Some(files) = crate::clip::files() else {
+                    self.status = "No files on the clipboard".into();
+                    return;
+                };
+                if files.cut {
+                    // A cut is pasted once.
+                    crate::clip::clear();
                 }
+                self.transfer(files.paths, self.panes[p].pane().path.clone(), files.cut || moving, None);
             }
+            Action::Undo => self.undo(),
             Action::Delete(p, permanent) => {
                 let paths = self.panes[p].pane().targets();
                 if paths.is_empty() {
@@ -731,8 +1090,7 @@ impl App {
                 if permanent {
                     self.dialog = Some(Dialog::ConfirmDelete { paths });
                 } else {
-                    self.busy = true;
-                    fsx::spawn_delete(self.bg(), paths, false);
+                    self.delete(paths, false);
                 }
             }
             Action::StartRename(p) => {
@@ -759,6 +1117,7 @@ impl App {
                 match std::fs::rename(&from, &to) {
                     Ok(()) => {
                         self.status = format!("Renamed to {name}");
+                        self.undo.push(fsx::Undo::moved(self.status.clone(), to.clone(), from));
                         self.panes[p].pane_mut().pending_select = Some(to);
                         self.refresh_all();
                     }
@@ -769,7 +1128,20 @@ impl App {
                 self.dialog = Some(Dialog::NewFolder { pane: p, name: "新しいフォルダー".into(), focus: true });
             }
             Action::OpenInNewTab(p, path) => self.new_tab(p, path),
-            Action::DragOut(p) => self.start_drag_out(frame, p),
+            Action::Drag(p) => self.drag_files(p),
+            Action::ToOther(p, mv) => {
+                let other = self.panes[1 - p].pane();
+                if !self.dual {
+                    self.status = format!("Show the second pane first ({})", crate::plat::keys("Ctrl+\\"));
+                } else if other.search.is_some() {
+                    self.status = "The other pane shows search results, not a folder".into();
+                } else {
+                    let (sources, dest) = (self.panes[p].pane().targets(), other.path.clone());
+                    if !sources.is_empty() {
+                        self.transfer(sources, dest, mv, None);
+                    }
+                }
+            }
             Action::ToggleFavorite(path) => {
                 if self.is_favorite(&path) {
                     self.remove_favorite(&path);
@@ -805,6 +1177,7 @@ impl App {
     }
 
     fn global_keys(&mut self, ctx: &egui::Context, out: &mut Vec<Action>) {
+        self.cancel_drags(ctx);
         if self.dialog.is_some() {
             if matches!(self.dialog, Some(Dialog::Preview(_))) && ctx.input_mut(|i| {
                 preview::consume_shortcut(i) || i.consume_key(egui::Modifiers::NONE, Key::Escape)
@@ -812,6 +1185,13 @@ impl App {
                 self.dialog = None;
             }
             return;
+        }
+        // Outside dialogs, only a text field keeps the keyboard. egui also hands it to buttons
+        // (it walks through them with Tab), and would then keep every key from the file list.
+        if let Some(focused) = ctx.memory(|m| m.focused())
+            && !ctx.text_edit_focused()
+        {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
         }
         let typing = ctx.egui_wants_keyboard_input();
         // Tabs: ⌘/Ctrl+T new, ⌘/Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab cycle, ⌘/Ctrl+1…9 jump.
@@ -898,7 +1278,7 @@ impl App {
         } else {
             (hidden, palette)
         };
-        if tab && self.dual {
+        if (tab || std::mem::take(&mut self.tab_pressed)) && self.dual {
             self.active = 1 - self.active;
         }
         if toggle_dual {
@@ -940,8 +1320,7 @@ impl App {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         let own = self.drag_out.as_ref().is_some_and(|d| dropped.iter().all(|p| d.paths.contains(p)));
         if !dropped.is_empty() && !own {
-            self.busy = true;
-            fsx::spawn_paste(self.bg(), dropped, self.panes[self.active].pane().path.clone(), false);
+            self.transfer(dropped, self.panes[self.active].pane().path.clone(), false, None);
         }
     }
 
@@ -949,6 +1328,8 @@ impl App {
         let mut add_current = false;
         let mut remove: Option<PathBuf> = None;
         let mut reorder: Option<(usize, usize)> = None;
+        // Dragged files can be dropped on the places listed here.
+        let dropping = self.file_drag.as_ref().is_some_and(|d| d.live);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             let a = self.active;
@@ -962,6 +1343,9 @@ impl App {
                 let id = egui::Id::unique(("favorite", path));
                 let r = side_row(ui, place_glyph(label, path), label, &cur == path, Some(id));
                 rects.push(r.rect);
+                if dropping {
+                    self.drop_zones.push((r.rect.intersect(ui.clip_rect()), path.clone()));
+                }
                 if r.clicked() {
                     out.push(Action::Navigate(a, path.clone()));
                 }
@@ -1002,7 +1386,11 @@ impl App {
                     Some(n) => crate::text::display_name(n),
                     None => d.display().to_string(),
                 };
-                if side_item(ui, Glyph::Drive, &label, &cur == d, &d.display().to_string()) {
+                let r = side_row(ui, Glyph::Drive, &label, &cur == d, None);
+                if dropping {
+                    self.drop_zones.push((r.rect.intersect(ui.clip_rect()), d.clone()));
+                }
+                if r.on_hover_text(d.display().to_string()).clicked() {
                     out.push(Action::Navigate(a, d.clone()));
                 }
             }
@@ -1010,7 +1398,11 @@ impl App {
                 section(ui, "RECENT");
                 for r in self.recent.iter().take(8) {
                     let name = r.file_name().map(crate::text::display_name).unwrap_or_else(|| r.display().to_string());
-                    if side_item(ui, Glyph::Clock, &name, false, &r.display().to_string()) {
+                    let row = side_row(ui, Glyph::Clock, &name, false, None);
+                    if dropping {
+                        self.drop_zones.push((row.rect.intersect(ui.clip_rect()), r.clone()));
+                    }
+                    if row.on_hover_text(r.display().to_string()).clicked() {
                         out.push(Action::Navigate(a, r.clone()));
                     }
                 }
@@ -1075,11 +1467,37 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui.button("Delete").clicked() {
                             let ps = paths.clone();
-                            after = Some(Box::new(move |app: &mut App| {
-                                app.busy = true;
-                                fsx::spawn_delete(app.bg(), ps, true);
-                            }));
+                            after = Some(Box::new(move |app: &mut App| app.delete(ps, true)));
                             keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Clash { job, names } => {
+                    ui.heading(if names.len() == 1 { "This name is already taken" } else { "These names are already taken" });
+                    ui.label(format!("{} of {} item(s) already exist in:", names.len(), job.sources.len()));
+                    ui.weak(job.dest.display().to_string());
+                    for name in names.iter().take(8) {
+                        ui.monospace(name);
+                    }
+                    if names.len() > 8 {
+                        ui.weak(format!("…and {} more", names.len() - 8));
+                    }
+                    ui.add_space(4.0);
+                    let answers = [
+                        ("Replace", fsx::OnClash::Replace, format!("The items that are there go to the {}", crate::plat::TRASH)),
+                        ("Skip", fsx::OnClash::Skip, "Leave these where they are; the other items still go".to_string()),
+                        ("Keep both", fsx::OnClash::KeepBoth, "Give the new items another name, like “name (2)”".to_string()),
+                    ];
+                    ui.horizontal(|ui| {
+                        for (label, answer, tip) in answers {
+                            if ui.button(label).on_hover_text(tip).clicked() {
+                                let (sources, dest, mv) = (std::mem::take(&mut job.sources), job.dest.clone(), job.mv);
+                                after = Some(Box::new(move |app: &mut App| app.transfer(sources, dest, mv, Some(answer))));
+                                keep = false;
+                            }
                         }
                         if ui.button("Cancel").clicked() {
                             keep = false;
@@ -1198,6 +1616,8 @@ impl App {
         let target = fsx::unique_target(&dir, &name);
         match std::fs::create_dir(&target) {
             Ok(()) => {
+                self.status = format!("Created folder {name}");
+                self.undo.push(fsx::Undo::made(self.status.clone(), target.clone()));
                 self.panes[p].pane_mut().pending_select = Some(target);
                 self.load(p);
             }
@@ -1207,6 +1627,24 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if crate::clip::OWN_SHORTCUTS {
+            crate::clip::shortcuts_to_events(&mut raw.events, crate::clip::text);
+        }
+        // Tab switches panes here. Seen by egui, it would move the keyboard focus onto the
+        // next button instead, except in a dialog or a text field, where that is its job.
+        if self.dialog.is_none() && !ctx.text_edit_focused() {
+            raw.events.retain(|e| match e {
+                egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if !modifiers.any() => {
+                    self.tab_pressed = true;
+                    false
+                }
+                egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } => !modifiers.shift_only(),
+                _ => true,
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.pacer.frame_start();
         let ctx = ui.ctx().clone();
@@ -1222,6 +1660,10 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         self.global_keys(&ctx, &mut actions);
         let (dual, stacked, tabs_vertical) = (self.dual, self.split_stacked, self.tabs_vertical);
+        if !dual {
+            self.pane_rects[1] = egui::Rect::NOTHING;
+        }
+        self.drop_zones.clear();
 
         let pal = theme::pal(ui);
         let side_frame = egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 8 });
@@ -1241,8 +1683,10 @@ impl eframe::App for App {
                 if p.loading {
                     ui.spinner();
                 }
-                if let Some((c, cut)) = &self.clipboard {
-                    ui.weak(format!("· clipboard: {} {}", c.len(), if *cut { "to move" } else { "to copy" }));
+                // Shown while the clipboard still holds what was copied here.
+                self.copied.take_if(|c| c.generation != crate::clip::generation());
+                if let Some(c) = &self.copied {
+                    ui.weak(format!("· clipboard: {} {}", c.count, if c.cut { "to move" } else { "to copy" }));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("?").on_hover_text("Keyboard shortcuts (F1)").clicked() {
@@ -1253,7 +1697,15 @@ impl eframe::App for App {
                         .on_hover_text("Display scale");
                     ui.checkbox(&mut self.type_to_filter, "Type to filter")
                         .on_hover_text("Start typing in the file list to filter it, without pressing Ctrl+F first");
-                    if self.busy {
+                    if self.ops > 0 {
+                        // Only for an operation that takes a while, so the bar does not flicker.
+                        let wait = STOP_AFTER.saturating_sub(self.ops_since.elapsed());
+                        if !wait.is_zero() {
+                            ui.ctx().request_repaint_after(wait);
+                        } else if ui.small_button("Stop").on_hover_text("Stop after the file that is being copied or deleted").clicked() {
+                            self.stop.store(true, Ordering::Relaxed);
+                            self.status = "Stopping…".into();
+                        }
                         ui.spinner();
                     }
                     ui.weak(&self.status);
@@ -1303,6 +1755,7 @@ impl eframe::App for App {
                     }
                 });
             } else {
+                self.pane_rects[0] = ui.available_rect_before_wrap();
                 self.pane_ui(ui, 0, &mut actions);
             }
         });
@@ -1317,6 +1770,8 @@ impl eframe::App for App {
         for a in actions {
             self.apply(a, frame);
         }
+        self.file_drag_tick(ui, frame);
+        self.tab_drag_tick(ui);
         if self.drag_out.is_some() {
             self.drag_out_tick(&ctx);
         }
@@ -1324,13 +1779,33 @@ impl eframe::App for App {
     }
 }
 
-fn pane_frame(ui: &mut egui::Ui, active: bool, add: impl FnOnce(&mut egui::Ui)) {
+/// `takes_drop`: a tab is dragged over the pane and can be dropped on it.
+fn pane_frame(ui: &mut egui::Ui, active: bool, takes_drop: bool, add: impl FnOnce(&mut egui::Ui)) {
     let pal = theme::pal(ui);
     let stroke = if active { pal.accent.gamma_multiply(0.7) } else { pal.border };
-    egui::Frame::new().stroke(egui::Stroke::new(1.0, stroke)).inner_margin(6.0).corner_radius(8.0).show(ui, |ui| {
+    let frame = egui::Frame::new().stroke(egui::Stroke::new(1.0, stroke)).inner_margin(6.0).corner_radius(8.0).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
         add(ui)
     });
+    if takes_drop {
+        let rect = frame.response.rect;
+        ui.painter().rect_filled(rect, 8.0, pal.accent.gamma_multiply(0.08));
+        ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
+    }
+}
+
+/// What a drag between panes carries, shown beside the pointer above everything else.
+fn drag_label(ui: &egui::Ui, pointer: egui::Pos2, text: &str) {
+    let pal = theme::pal(ui);
+    let galley = theme::elided(ui, text, egui::FontId::proportional(12.0), pal.strong, 260.0);
+    let rect = egui::Rect::from_min_size(pointer + egui::vec2(14.0, 16.0), galley.size() + egui::vec2(16.0, 10.0));
+    // Near the right or bottom edge of the window, stay inside it.
+    let room = ui.ctx().content_rect().shrink(4.0).max - rect.max;
+    let rect = rect.translate(room.min(egui::Vec2::ZERO));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag-label")));
+    painter.rect_filled(rect, 6.0, pal.surface);
+    painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+    painter.galley(rect.min + egui::vec2(8.0, 5.0), galley, pal.strong);
 }
 
 #[derive(Clone, Copy)]
@@ -1479,11 +1954,7 @@ fn place_glyph(label: &str, path: &std::path::Path) -> Glyph {
 }
 
 /// One sidebar row: glyph + label, with a pill highlight when it is the current folder.
-fn side_item(ui: &mut egui::Ui, g: Glyph, label: &str, selected: bool, tip: &str) -> bool {
-    side_row(ui, g, label, selected, None).on_hover_text(tip).clicked()
-}
-
-/// The row itself. With a `drag_id` the row also senses drags, under an id that stays put
+/// With a `drag_id` the row also senses drags, under an id that stays put
 /// when rows are reordered.
 fn side_row(ui: &mut egui::Ui, g: Glyph, label: &str, selected: bool, drag_id: Option<egui::Id>) -> egui::Response {
     let pal = theme::pal(ui);
@@ -1668,6 +2139,546 @@ mod tests {
         app.poll();
         assert_eq!(ctx.tex_manager().read().num_allocated(), num_textures);
         assert!(matches!(app.dialog, Some(Dialog::Preview(ref preview)) if preview.req == stale_req + 1));
+    }
+
+    /// A dual-pane window on two new folders: `left` holding `files`, and an empty `right`.
+    struct TwoPanes {
+        ctx: egui::Context,
+        app: App,
+        frame: eframe::Frame,
+        left: PathBuf,
+        right: PathBuf,
+    }
+
+    impl TwoPanes {
+        fn new(test: &str, files: &[&str]) -> Self {
+            let root = std::env::temp_dir().join(format!("app8823-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (left, right) = (root.join("left"), root.join("right"));
+            std::fs::create_dir_all(&left).unwrap();
+            std::fs::create_dir_all(&right).unwrap();
+            for name in files {
+                std::fs::write(left.join(name), name).unwrap();
+            }
+            let ctx = egui::Context::default();
+            let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            app.dual = true;
+            app.navigate(0, left.clone(), true);
+            app.navigate(1, right.clone(), true);
+            let mut this = Self { ctx, app, frame: eframe::Frame::_new_kittest(), left, right };
+            this.settle();
+            this
+        }
+
+        /// One frame, with `modifiers` held while `events` happen.
+        fn draw(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) -> Vec<egui::epaint::ClippedShape> {
+            self.draw_and(events, modifiers, |_| ()).0
+        }
+
+        /// `read` runs at the end of the frame. Only then does egui know for sure where the
+        /// frame put its widgets; between frames it may answer with an older frame.
+        fn draw_and<R>(
+            &mut self,
+            mut events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+            read: impl Fn(&egui::Context) -> R,
+        ) -> (Vec<egui::epaint::ClippedShape>, R) {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut result = None;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                self.app.ui(ui, &mut self.frame);
+                result = Some(read(ui.ctx()));
+            });
+            output.textures_delta.clear();
+            (output.shapes, result.unwrap())
+        }
+
+        /// Draw until the listings and file operations running in the background are done.
+        fn settle(&mut self) {
+            for _ in 0..1000 {
+                self.draw(vec![], egui::Modifiers::NONE);
+                if self.app.ops == 0 && self.app.panes.iter().all(|group| !group.pane().loading) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("background work did not finish");
+        }
+
+        /// Where the list shows the file or folder called `name`.
+        fn item(&mut self, name: &str) -> egui::Pos2 {
+            text_in(&self.draw(vec![], egui::Modifiers::NONE), name).expect("item in a list")
+        }
+
+        fn tab(&mut self, id: u64) -> egui::Rect {
+            let tab = egui::Id::unique(("tab", id));
+            self.draw_and(vec![], egui::Modifiers::NONE, |ctx| ctx.read_response(tab)).1.expect("tab in a strip").rect
+        }
+
+        fn tab_ids(&self, p: usize) -> Vec<u64> {
+            self.app.panes[p].tabs.iter().map(|tab| tab.id).collect()
+        }
+
+        /// Press the mouse button at `from` and drag to `to`, without releasing.
+        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, modifiers: egui::Modifiers) {
+            self.draw(vec![egui::Event::PointerMoved(from), button(from, true)], modifiers);
+            self.draw(vec![egui::Event::PointerMoved(from + egui::vec2(12.0, 3.0))], modifiers);
+            self.draw(vec![egui::Event::PointerMoved(to)], modifiers);
+        }
+
+        fn release(&mut self, at: egui::Pos2, modifiers: egui::Modifiers) {
+            self.draw(vec![button(at, false)], modifiers);
+            self.settle();
+        }
+
+        /// Click what the window shows as `text`: an item in a list, or a button.
+        fn click(&mut self, text: &str) {
+            let frame = self.draw(vec![], egui::Modifiers::NONE);
+            let at = text_in(&frame, text).unwrap_or_else(|| panic!("{text:?} is not on screen"));
+            self.draw(vec![egui::Event::PointerMoved(at), button(at, true), button(at, false)], egui::Modifiers::NONE);
+            self.settle();
+        }
+
+        /// What the keyboard sent, and then whatever that started.
+        fn send(&mut self, event: egui::Event) {
+            let modifiers = match &event {
+                egui::Event::Key { modifiers, .. } => *modifiers,
+                _ => egui::Modifiers::NONE,
+            };
+            self.draw(vec![event], modifiers);
+            self.settle();
+        }
+
+        fn undo(&mut self) {
+            self.send(key(Key::Z, egui::Modifiers::COMMAND));
+        }
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> =
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TwoPanes {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.left.parent().unwrap());
+        }
+    }
+
+    /// Where a drawn frame shows `text`.
+    fn text_in(frame: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Pos2> {
+        frame.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.visual_bounding_rect().center()),
+            _ => None,
+        })
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// ⌘/Ctrl+V as it reaches the app (see `clip::shortcuts_to_events`).
+    fn paste() -> egui::Event {
+        egui::Event::Paste(String::new())
+    }
+
+    #[test]
+    fn copied_files_are_pasted_from_the_clipboard() {
+        let mut t = TwoPanes::new("clip-copy", &["メモ.txt"]);
+        t.click("メモ.txt");
+        t.send(egui::Event::Copy);
+        let held = crate::clip::files().expect("files on the clipboard");
+        assert_eq!((held.paths, held.cut), (vec![t.left.join("メモ.txt")], false));
+        assert!(text_in(&t.draw(vec![], egui::Modifiers::NONE), "· clipboard: 1 to copy").is_some());
+
+        t.send(key(Key::Tab, egui::Modifiers::NONE));
+        t.send(paste());
+        assert_eq!(TwoPanes::names(&t.right), ["メモ.txt"]);
+        assert_eq!(TwoPanes::names(&t.left), ["メモ.txt"]);
+        // A copy stays on the clipboard. Pasted into the folder it came from, it makes a
+        // duplicate, without asking.
+        t.send(key(Key::Tab, egui::Modifiers::NONE));
+        t.send(paste());
+        assert_eq!(TwoPanes::names(&t.left), ["メモ (2).txt", "メモ.txt"]);
+        assert!(t.app.dialog.is_none());
+
+        // Files that another app put there are pasted just the same.
+        let outside = t.left.parent().unwrap().join("from elsewhere.txt");
+        std::fs::write(&outside, "x").unwrap();
+        assert!(crate::clip::set_files(std::slice::from_ref(&outside), false));
+        assert!(text_in(&t.draw(vec![], egui::Modifiers::NONE), "· clipboard: 1 to copy").is_none(), "no longer what this app copied");
+        t.send(paste());
+        assert_eq!(TwoPanes::names(&t.left), ["from elsewhere.txt", "メモ (2).txt", "メモ.txt"]);
+        // On the Mac, ⌥⌘V moves what was copied, as in Finder.
+        if cfg!(target_os = "macos") {
+            t.send(key(Key::Tab, egui::Modifiers::NONE));
+            t.send(key(Key::V, egui::Modifiers::COMMAND | egui::Modifiers::ALT));
+            assert!(!outside.exists());
+            assert_eq!(TwoPanes::names(&t.right), ["from elsewhere.txt", "メモ.txt"]);
+        }
+    }
+
+    #[test]
+    fn a_cut_moves_the_files_once_and_can_be_undone() {
+        let mut t = TwoPanes::new("clip-cut", &["メモ.txt"]);
+        t.click("メモ.txt");
+        t.send(egui::Event::Cut);
+        assert!(text_in(&t.draw(vec![], egui::Modifiers::NONE), "· clipboard: 1 to move").is_some());
+        t.send(key(Key::Tab, egui::Modifiers::NONE));
+        t.send(paste());
+        assert!(TwoPanes::names(&t.left).is_empty());
+        assert_eq!(TwoPanes::names(&t.right), ["メモ.txt"]);
+
+        // The clipboard no longer holds them: a second paste has nothing to move.
+        assert!(crate::clip::files().is_none());
+        t.send(paste());
+        assert_eq!(t.app.status, "No files on the clipboard");
+
+        t.undo();
+        assert_eq!(t.app.status, "Undone: Moved 1 item(s)");
+        assert_eq!(TwoPanes::names(&t.left), ["メモ.txt"]);
+        assert!(TwoPanes::names(&t.right).is_empty());
+        t.undo();
+        assert_eq!(t.app.status, "Nothing to undo");
+    }
+
+    #[test]
+    fn a_taken_name_asks_before_anything_is_touched() {
+        let mut t = TwoPanes::new("clash", &["置換される.txt", "other.txt"]);
+        std::fs::write(t.right.join("置換される.txt"), "old").unwrap();
+        let read = |t: &TwoPanes| std::fs::read_to_string(t.right.join("置換される.txt")).unwrap();
+        t.send(key(Key::A, egui::Modifiers::COMMAND));
+        t.send(egui::Event::Copy);
+        t.send(key(Key::Tab, egui::Modifiers::NONE));
+        t.send(paste());
+        assert!(matches!(&t.app.dialog, Some(Dialog::Clash { names, .. }) if names == &["置換される.txt"]));
+        assert_eq!((read(&t), TwoPanes::names(&t.right).len()), ("old".into(), 1));
+
+        // Cancel leaves everything as it was.
+        t.click("Cancel");
+        assert!(t.app.dialog.is_none());
+        assert_eq!((read(&t), TwoPanes::names(&t.right).len()), ("old".into(), 1));
+
+        // Replace: the old file goes to the trash, and Ctrl+Z brings it back.
+        t.send(paste());
+        t.click("Replace");
+        assert_eq!(read(&t), "置換される.txt");
+        assert_eq!(TwoPanes::names(&t.right), ["other.txt", "置換される.txt"]);
+        assert!(fsx::test_trash::holds("置換される.txt"));
+        t.undo();
+        assert_eq!((read(&t), TwoPanes::names(&t.right).len()), ("old".into(), 1));
+        assert_eq!(TwoPanes::names(&t.left), ["other.txt", "置換される.txt"]);
+    }
+
+    #[test]
+    fn renaming_creating_and_trashing_can_be_undone() {
+        let mut t = TwoPanes::new("undo", &["undo-app-test.txt"]);
+        let file = t.left.join("undo-app-test.txt");
+        t.app.apply(Action::CommitRename(0, file.clone(), "改名.txt".into()), &eframe::Frame::_new_kittest());
+        t.settle();
+        assert_eq!(TwoPanes::names(&t.left), ["改名.txt"]);
+        t.undo();
+        assert_eq!(TwoPanes::names(&t.left), ["undo-app-test.txt"]);
+
+        t.app.create_folder(0, "新しいフォルダー".into());
+        t.settle();
+        assert_eq!(TwoPanes::names(&t.left), ["undo-app-test.txt", "新しいフォルダー"]);
+        t.undo();
+        assert_eq!(TwoPanes::names(&t.left), ["undo-app-test.txt"]);
+
+        t.click("undo-app-test.txt");
+        t.app.apply(Action::Delete(0, false), &eframe::Frame::_new_kittest());
+        t.settle();
+        assert!(TwoPanes::names(&t.left).is_empty() && fsx::test_trash::holds("undo-app-test.txt"));
+        t.undo();
+        assert_eq!(TwoPanes::names(&t.left), ["undo-app-test.txt"]);
+        assert_eq!(t.app.status, format!("Undone: Moved 1 item(s) to the {}", crate::plat::TRASH));
+    }
+
+    #[test]
+    fn files_dragged_to_the_other_pane_move_there() {
+        let mut t = TwoPanes::new("drag-move", &["メモ.txt", "写真.png", "stays.txt"]);
+        // Select two files, then drag one of them: both go.
+        let first = t.item("メモ.txt");
+        t.draw(vec![egui::Event::PointerMoved(first), button(first, true), button(first, false)], egui::Modifiers::NONE);
+        let second = t.item("写真.png");
+        t.draw(vec![egui::Event::PointerMoved(second), button(second, true), button(second, false)], egui::Modifiers::COMMAND);
+        assert_eq!(t.app.panes[0].pane().selected.len(), 2);
+
+        let over = t.app.pane_rects[1].center();
+        t.drag(second, over, egui::Modifiers::NONE);
+        assert!(t.app.drag_out.is_none(), "the drag stays inside the window");
+        let frame = t.draw(vec![], egui::Modifiers::NONE);
+        assert!(text_in(&frame, "Move 2 items to right").is_some(), "the pointer says what a release would do");
+        assert_eq!(TwoPanes::names(&t.left).len(), 3, "nothing moves before the release");
+        t.release(over, egui::Modifiers::NONE);
+
+        assert_eq!(TwoPanes::names(&t.left), ["stays.txt"]);
+        assert_eq!(TwoPanes::names(&t.right), ["メモ.txt", "写真.png"]);
+        // Both lists were reloaded.
+        assert_eq!(t.app.panes[0].pane().entries.len(), 1);
+        assert_eq!(t.app.panes[1].pane().entries.len(), 2);
+        assert!(t.app.file_drag.is_none());
+    }
+
+    #[test]
+    fn the_copy_key_copies_dragged_files_instead() {
+        let mut t = TwoPanes::new("drag-copy", &["メモ.txt"]);
+        let copy_key = if cfg!(target_os = "macos") { egui::Modifiers::ALT } else { egui::Modifiers::COMMAND };
+        let (item, over) = (t.item("メモ.txt"), t.app.pane_rects[1].center());
+        t.drag(item, over, copy_key);
+        assert!(text_in(&t.draw(vec![], copy_key), "Copy メモ.txt to right").is_some());
+        t.release(over, copy_key);
+        assert_eq!(TwoPanes::names(&t.left), ["メモ.txt"]);
+        assert_eq!(TwoPanes::names(&t.right), ["メモ.txt"]);
+    }
+
+    #[test]
+    fn a_file_drag_ends_without_a_move_unless_dropped_on_the_other_folder() {
+        let mut t = TwoPanes::new("drag-nowhere", &["メモ.txt"]);
+        let item = t.item("メモ.txt");
+        let over = t.app.pane_rects[1].center();
+        let unmoved = |t: &TwoPanes| TwoPanes::names(&t.left) == ["メモ.txt"] && TwoPanes::names(&t.right).is_empty();
+
+        // Released over its own pane.
+        let own = t.app.pane_rects[0].center();
+        t.drag(item, own, egui::Modifiers::NONE);
+        t.release(own, egui::Modifiers::NONE);
+        assert!(unmoved(&t));
+
+        // Esc gives the drag up, and leaves the selection alone.
+        t.drag(item, over, egui::Modifiers::NONE);
+        let esc = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        t.draw(vec![esc], egui::Modifiers::NONE);
+        t.release(over, egui::Modifiers::NONE);
+        assert!(unmoved(&t));
+        assert_eq!(t.app.panes[0].pane().selected.len(), 1);
+
+        // The other pane shows the same folder: moving the file there would do nothing.
+        t.app.navigate(1, t.left.clone(), true);
+        t.settle();
+        t.drag(item, over, egui::Modifiers::NONE);
+        assert!(text_in(&t.draw(vec![], egui::Modifiers::NONE), "メモ.txt to left").is_none(), "nothing is offered");
+        t.release(over, egui::Modifiers::NONE);
+        assert!(t.app.undo.is_empty() && TwoPanes::names(&t.left) == ["メモ.txt"]);
+
+        // The other pane shows search results, which are not a folder.
+        t.app.navigate(1, t.right.clone(), true);
+        t.settle();
+        t.app.start_search(1, "none".into());
+        t.settle();
+        t.drag(item, over, egui::Modifiers::NONE);
+        t.release(over, egui::Modifiers::NONE);
+        assert!(unmoved(&t));
+    }
+
+    #[test]
+    fn a_file_drag_that_leaves_the_window_is_handed_to_the_os() {
+        let mut t = TwoPanes::new("drag-out", &["メモ.txt"]);
+        let item = t.item("メモ.txt");
+        let over = t.app.pane_rects[1].center();
+        t.drag(item, egui::pos2(1100.0, 400.0), egui::Modifiers::NONE);
+        let handed = t.app.drag_out.as_ref().expect("OS drag");
+        assert_eq!(handed.paths, [t.left.join("メモ.txt")]);
+        // Back in the window it is the OS's drag: the release here does not move the file.
+        t.draw(vec![egui::Event::PointerMoved(over)], egui::Modifiers::NONE);
+        t.release(over, egui::Modifiers::NONE);
+        assert_eq!(TwoPanes::names(&t.left), ["メモ.txt"]);
+        assert!(t.app.file_drag.is_none());
+
+        // The same with a single pane: inside the window the drag is ours, outside the OS's.
+        t.app.drag_out = None;
+        t.app.dual = false;
+        t.settle();
+        let item = t.item("メモ.txt");
+        t.drag(item, item + egui::vec2(40.0, 0.0), egui::Modifiers::NONE);
+        assert!(t.app.drag_out.is_none() && t.app.file_drag.is_some());
+        t.draw(vec![egui::Event::PointerMoved(egui::pos2(400.0, 700.0))], egui::Modifiers::NONE);
+        assert!(t.app.drag_out.is_some());
+        t.release(egui::pos2(400.0, 700.0), egui::Modifiers::NONE);
+        assert_eq!(TwoPanes::names(&t.left), ["メモ.txt"]);
+    }
+
+    #[test]
+    fn dragged_files_drop_on_folders_wherever_they_are_shown() {
+        let mut t = TwoPanes::new("drop-zones", &["a.txt", "b.txt", "c.txt", "d.txt"]);
+        let sub = t.left.join("sub");
+        let place = t.left.parent().unwrap().join("place");
+        for dir in [&sub, &place] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        t.app.quick.push(("A favorite place".into(), place.clone()));
+        t.app.refresh_all();
+        t.settle();
+        let none = egui::Modifiers::NONE;
+
+        // A folder in the list, in the pane the files come from.
+        let (from, onto) = (t.item("a.txt"), t.item("sub"));
+        t.drag(from, onto, none);
+        assert!(text_in(&t.draw(vec![], none), "Move a.txt to sub").is_some());
+        t.release(onto, none);
+        assert_eq!(TwoPanes::names(&sub), ["a.txt"]);
+
+        // A folder does not go into itself, and nothing says it would.
+        let onto = t.item("sub");
+        t.drag(onto, onto + egui::vec2(30.0, 0.0), none);
+        assert!(text_in(&t.draw(vec![], none), "sub").is_some() && text_in(&t.draw(vec![], none), "Move sub to sub").is_none());
+        t.release(onto + egui::vec2(30.0, 0.0), none);
+        assert!(sub.is_dir() && TwoPanes::names(&sub) == ["a.txt"]);
+
+        // A place in the sidebar.
+        let (from, onto) = (t.item("b.txt"), t.item("A favorite place"));
+        t.drag(from, onto, none);
+        t.release(onto, none);
+        assert_eq!(TwoPanes::names(&place), ["b.txt"]);
+
+        // A tab, here a background tab of the other pane.
+        t.app.new_tab(1, place.clone());
+        t.app.switch_tab(1, 0);
+        t.settle();
+        let (from, onto) = (t.item("c.txt"), t.tab(t.tab_ids(1)[1]).center());
+        t.drag(from, onto, none);
+        assert!(text_in(&t.draw(vec![], none), "Move c.txt to place").is_some());
+        t.release(onto, none);
+        assert_eq!(TwoPanes::names(&place), ["b.txt", "c.txt"]);
+
+        // A folder of the address bar: out of `sub`, back up into `left`. With a single pane too.
+        t.app.dual = false;
+        t.app.navigate(0, sub.clone(), true);
+        t.settle();
+        // ("left" is also listed under RECENT in the sidebar; take the one inside the pane.)
+        let frame = t.draw(vec![], none);
+        let pane = t.app.pane_rects[0];
+        let onto = frame
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "left" => Some(text.visual_bounding_rect().center()).filter(|at| pane.contains(*at)),
+                _ => None,
+            })
+            .expect("the folder in the address bar");
+        let from = t.item("a.txt");
+        t.drag(from, onto, none);
+        assert!(text_in(&t.draw(vec![], none), "Move a.txt to left").is_some());
+        t.release(onto, none);
+        assert!(TwoPanes::names(&sub).is_empty());
+        assert_eq!(TwoPanes::names(&t.left), ["a.txt", "d.txt", "sub"]);
+        // Each of these was a move that Ctrl+Z takes back, the last one first.
+        t.undo();
+        assert_eq!(TwoPanes::names(&sub), ["a.txt"]);
+    }
+
+    #[test]
+    fn f6_sends_the_selection_to_the_other_pane() {
+        let mut t = TwoPanes::new("f6", &["メモ.txt", "stays.txt"]);
+        t.click("メモ.txt");
+        t.send(key(Key::F6, egui::Modifiers::NONE));
+        assert_eq!(TwoPanes::names(&t.left), ["stays.txt"]);
+        assert_eq!(TwoPanes::names(&t.right), ["メモ.txt"]);
+        // Shift+F6 copies. From the other pane, it comes back this way.
+        t.send(key(Key::Tab, egui::Modifiers::NONE));
+        t.send(key(Key::F6, egui::Modifiers::SHIFT));
+        assert_eq!(TwoPanes::names(&t.left), ["stays.txt", "メモ.txt"]);
+        assert_eq!(TwoPanes::names(&t.right), ["メモ.txt"]);
+        // Tab keeps switching panes, and the list keeps the keyboard.
+        for active in [0, 1, 0] {
+            t.send(key(Key::Tab, egui::Modifiers::NONE));
+            assert_eq!(t.app.active, active);
+        }
+        // With one pane there is nowhere to send to.
+        t.app.dual = false;
+        t.send(key(Key::F6, egui::Modifiers::NONE));
+        assert!(t.app.status.starts_with("Show the second pane first"));
+        assert_eq!(TwoPanes::names(&t.left), ["stays.txt", "メモ.txt"]);
+    }
+
+    #[test]
+    fn tab_is_kept_from_egui_outside_dialogs() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let tab = |modifiers| egui::RawInput { events: vec![key(Key::Tab, modifiers)], ..Default::default() };
+        let mut raw = tab(egui::Modifiers::NONE);
+        app.raw_input_hook(&ctx, &mut raw);
+        assert!(raw.events.is_empty() && app.tab_pressed);
+        // Ctrl+Tab (next tab) is not egui's key, and passes.
+        let mut raw = tab(egui::Modifiers::CTRL);
+        app.raw_input_hook(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1);
+        // In a dialog Tab walks through its buttons, as usual.
+        app.dialog = Some(Dialog::Help);
+        let mut raw = tab(egui::Modifiers::NONE);
+        app.raw_input_hook(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1);
+    }
+
+    #[test]
+    fn a_tab_dragged_to_the_other_pane_moves_there() {
+        let mut t = TwoPanes::new("drag-tab", &[]);
+        t.app.new_tab(0, t.left.clone());
+        t.app.new_tab(1, t.right.clone());
+        t.settle();
+        let (left, right) = (t.tab_ids(0), t.tab_ids(1));
+        let moved = left[0]; // a background tab
+
+        // Onto the second tab of the other strip, left of its middle: it goes between the two.
+        let from = t.tab(moved).center();
+        let onto = t.tab(right[1]).left_center() + egui::vec2(3.0, 0.0);
+        t.drag(from, onto, egui::Modifiers::NONE);
+        assert_eq!(t.tab_ids(0), left, "nothing moves before the release");
+        t.release(onto, egui::Modifiers::NONE);
+        assert_eq!(t.tab_ids(0), [left[1]]);
+        assert_eq!(t.tab_ids(1), [right[0], moved, right[1]]);
+        assert_eq!((t.app.active, t.app.panes[1].tabs[t.app.panes[1].selected].id), (1, moved));
+        assert!(t.app.tab_drag.is_none());
+
+        // Back, onto the file list: it goes to the end of that strip. Esc first gives a drag up.
+        let from = t.tab(moved).center();
+        let onto = t.app.pane_rects[0].center();
+        t.drag(from, onto, egui::Modifiers::NONE);
+        let esc = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        t.draw(vec![esc], egui::Modifiers::NONE);
+        t.release(onto, egui::Modifiers::NONE);
+        assert_eq!(t.tab_ids(1), [right[0], moved, right[1]]);
+        t.drag(from, onto, egui::Modifiers::NONE);
+        t.release(onto, egui::Modifiers::NONE);
+        assert_eq!(t.tab_ids(0), [left[1], moved]);
+        assert_eq!(t.tab_ids(1), right);
+        assert_eq!((t.app.active, t.app.panes[0].selected), (0, 1));
+    }
+
+    #[test]
+    fn the_last_tab_of_a_pane_leaves_a_new_tab_behind() {
+        let mut t = TwoPanes::new("drag-last-tab", &["メモ.txt"]);
+        let (moved, other) = (t.tab_ids(0)[0], t.tab_ids(1)[0]);
+        // A search is still running in the tab when it moves.
+        t.app.start_search(0, "メモ".into());
+        let req = t.app.panes[0].pane().req;
+        let from = t.tab(moved).center();
+        let onto = t.app.pane_rects[1].center();
+        t.drag(from, onto, egui::Modifiers::NONE);
+        t.release(onto, egui::Modifiers::NONE);
+
+        assert_eq!(t.tab_ids(1), [other, moved]);
+        let behind = t.tab_ids(0);
+        assert!(behind.len() == 1 && behind[0] != moved);
+        assert_eq!(t.app.panes[0].pane().path, t.left);
+        // What the search finds reaches the tab in its new pane.
+        let found = fsx::Entry::new(t.left.join("late.txt"), "late.txt".into(), None, None);
+        t.app.tx.send(Msg::SearchBatch { pane: 0, req, items: vec![found], scanned: 9 }).unwrap();
+        t.app.poll();
+        let pane = t.app.panes[1].pane();
+        assert!(pane.entries.iter().any(|e| e.name == "late.txt"));
+        assert_eq!(pane.search.as_ref().map(|s| s.scanned), Some(9));
     }
 
     #[test]

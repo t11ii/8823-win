@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod clip;
 mod config;
 mod dragout;
 mod fonts;
@@ -46,6 +47,8 @@ fn main() -> eframe::Result {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: app_viewport(),
+        // ⌘/Ctrl+C/X/V are turned into clipboard events in `clip.rs` where it knows how.
+        clipboard_shortcuts: !clip::OWN_SHORTCUTS,
         ..Default::default()
     };
     // Windows: don't block in SwapBuffers until vsync. With vsync every frame stalled the UI
