@@ -8,6 +8,7 @@ A fast, keyboard-driven file manager for Windows and macOS, written in Rust, wit
 - Tabs (`Ctrl+T` / `Ctrl+W`, `Ctrl+Tab`, `Ctrl+1…9`, middle-click or `Ctrl+Enter` a folder to open it in a new tab). Drag tabs to reorder; show the tab strip on top or down the left side.
 - Single or dual pane, side by side or top/bottom, switched from the toolbar icons (`Ctrl+\` toggles; Tab switches pane).
 - In dual-pane view, each pane has its own tab strip. Tab shortcuts act on the focused pane.
+- Hide the sidebar to give the lists the whole window: the button at the top left, or `Ctrl+B`.
 - Drag files onto a folder to move them there: a folder in the list, a tab, a place in the sidebar, a part of the address bar, or the other pane as a whole. As in Explorer and Finder, files are copied instead when the folder is on another drive; hold `Ctrl` to copy or `Shift` to move (`⌥` and `⌘` on macOS). `Esc` cancels a drag. Dragged out of the window, files go to other apps.
 - In dual-pane view, `F6` moves the selection to the other pane and `Shift+F6` copies it. A tab dragged onto the other pane joins that pane's strip, at the marked place.
 - Change the display scale from the percentage in the status bar. Use `Ctrl+-` to fit more items on screen and `Ctrl+0` to reset. The scale is saved between launches.
@@ -102,6 +103,7 @@ GitHub Actions (`.github/workflows/build.yml`) builds `8823-win.zip` (containing
 | Delete / Shift+Delete | Recycle Bin / delete permanently |
 | Ctrl+Shift+N | New folder |
 | Ctrl+\\ / Tab | Dual pane / switch pane |
+| Ctrl+B | Show or hide the sidebar |
 | Ctrl+H | Show hidden files |
 | Ctrl+- / Ctrl+0 | Zoom out / reset display scale |
 | F5 | Refresh |

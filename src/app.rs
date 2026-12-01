@@ -65,6 +65,8 @@ pub struct App {
     tabs_vertical: bool,
     /// Dual pane arranged top/bottom instead of left/right.
     split_stacked: bool,
+    /// The sidebar (favorites, volumes, recent folders) is shown.
+    show_sidebar: bool,
     thumbs: crate::thumbs::Thumbs,
     ui_zoom: f32,
     type_to_filter: bool,
@@ -213,6 +215,7 @@ impl App {
             next_tab_id: 2,
             tabs_vertical: false,
             split_stacked: false,
+            show_sidebar: true,
             thumbs: crate::thumbs::Thumbs::new(),
             ui_zoom,
             type_to_filter: true,
@@ -1252,6 +1255,9 @@ impl App {
             self.switch_tab(p, if j == 8 { n - 1 } else { j });
         }
 
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::B)) {
+            self.show_sidebar = !self.show_sidebar;
+        }
         let (tab, toggle_dual, hidden, palette, search, help) = ctx.input_mut(|i| {
             (
                 !typing && i.consume_key(egui::Modifiers::NONE, Key::Tab),
@@ -1713,11 +1719,13 @@ impl eframe::App for App {
             });
         });
 
-        egui::Panel::left("sidebar")
-            .default_size(200.0)
-            .frame(side_frame)
-            .show_separator_line(false)
-            .show(ui, |ui| self.sidebar(ui, &mut actions));
+        if self.show_sidebar {
+            egui::Panel::left("sidebar")
+                .default_size(200.0)
+                .frame(side_frame)
+                .show_separator_line(false)
+                .show(ui, |ui| self.sidebar(ui, &mut actions));
+        }
 
         if tabs_vertical && !dual {
             egui::Panel::left("vtabs").default_size(180.0).frame(side_frame).show_separator_line(false).show(ui, |ui| {
@@ -1729,6 +1737,19 @@ impl eframe::App for App {
         let central = egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 4 });
         egui::CentralPanel::default().frame(central).show(ui, |ui| {
             ui.horizontal(|ui| {
+                let tip = format!("{} sidebar ({})", if self.show_sidebar { "Hide" } else { "Show" }, crate::plat::keys("Ctrl+B"));
+                // Beside the tab strip the row is a little taller than the button; lower it
+                // to the level of the icons on the right.
+                let lower = if !dual && !tabs_vertical { 2.0 } else { 0.0 };
+                let toggle = ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(lower);
+                    icon_button(ui, Icon::Sidebar, self.show_sidebar, &tip)
+                });
+                if toggle.inner {
+                    self.show_sidebar = !self.show_sidebar;
+                }
+                ui.add_space(4.0);
                 let icons_w = 210.0;
                 if !dual && !tabs_vertical {
                     let w = (ui.available_width() - icons_w).max(80.0);
@@ -1817,6 +1838,7 @@ enum Icon {
     DualStacked,
     /// Tab strip position; `true` = currently on the left.
     TabsSide(bool),
+    Sidebar,
 }
 
 /// A small painted toolbar button. Returns true when clicked.
@@ -1855,6 +1877,15 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, tip: &str) -> bool
         Icon::DualStacked => {
             p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
             p.line_segment([egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)], st);
+        }
+        Icon::Sidebar => {
+            // A window with its side column marked off, and two entries in the column.
+            p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
+            let x = r.left() + 6.0;
+            p.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], st);
+            for y in [r.top() + 4.0, r.top() + 7.0] {
+                p.line_segment([egui::pos2(r.left() + 2.5, y), egui::pos2(x - 2.0, y)], egui::Stroke::new(1.0, c));
+            }
         }
         Icon::TabsSide(left) => {
             p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
@@ -2600,6 +2631,19 @@ mod tests {
         t.send(key(Key::F6, egui::Modifiers::NONE));
         assert!(t.app.status.starts_with("Show the second pane first"));
         assert_eq!(TwoPanes::names(&t.left), ["stays.txt", "メモ.txt"]);
+    }
+
+    #[test]
+    fn the_sidebar_can_be_hidden_and_shown() {
+        let mut t = TwoPanes::new("sidebar", &[]);
+        let shown = |t: &mut TwoPanes| text_in(&t.draw(vec![], egui::Modifiers::NONE), "FAVORITES").is_some();
+        assert!(shown(&mut t));
+        let wide = t.app.pane_rects[0].width();
+        t.send(key(Key::B, egui::Modifiers::COMMAND));
+        assert!(!shown(&mut t));
+        assert!(t.app.pane_rects[0].width() > wide, "the panes take the room");
+        t.send(key(Key::B, egui::Modifiers::COMMAND));
+        assert!(shown(&mut t));
     }
 
     #[test]

@@ -106,6 +106,7 @@ pub fn help() -> Vec<(String, String)> {
         ("Ctrl+I", "Open or close file preview"),
         ("Ctrl+- / Ctrl+0", "Make the display smaller / reset display scale"),
         ("Ctrl+\\", "Toggle dual pane"),
+        ("Ctrl+B", "Show or hide the sidebar"),
         ("Tab", "Switch pane"),
         ("F6 / Shift+F6", "Move / copy the selection to the other pane"),
         (
