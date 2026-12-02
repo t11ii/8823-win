@@ -1,14 +1,21 @@
-//! On-demand previews. File reads and decoding happen on a worker thread.
+//! The preview panel: what the item under the cursor looks like. File reads and decoding
+//! happen on a worker thread, and only while the panel is open.
 
-use crate::fsx::{Bg, Msg};
+use crate::fsx::{Bg, Entry, Msg};
 use eframe::egui::{self, ColorImage, Key, Modifiers, TextureHandle};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 const TEXT_BYTES: usize = 64 * 1024;
 const RASTER_EDGE: u32 = 1280;
 const MEDIA_BYTES: u64 = 80 * 1024 * 1024;
+/// How long the item shown before stays on screen while the next one loads. Most files
+/// load faster than this, so walking down a list does not flicker.
+const KEEP: Duration = Duration::from_millis(200);
+/// The narrowest the panel gets.
+pub const MIN_WIDTH: f32 = 180.0;
 
 pub enum Content<T> {
     Raster { image: T, pdf: bool },
@@ -23,33 +30,75 @@ enum State {
     Ready(Result<Content<TextureHandle>, String>),
 }
 
-pub struct Preview {
-    pub req: u64,
+/// The item shown, as the file list had it. A file that has changed since is read again.
+struct Item {
     path: PathBuf,
     name: String,
+    is_dir: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+pub struct Preview {
+    pub req: u64,
+    item: Option<Item>,
     state: State,
+    /// What the item before this one looked like (see `KEEP`), and since when it is stale.
+    before: Option<Content<TextureHandle>>,
+    since: Instant,
     reset_scroll: bool,
 }
 
 impl Preview {
-    pub fn new(req: u64, path: PathBuf) -> Self {
-        let name = crate::text::display_name(path.file_name().unwrap_or(path.as_os_str()));
+    /// A panel with nothing in it yet.
+    pub fn new() -> Self {
         Self {
-            req,
-            path,
-            name,
-            state: State::Waiting,
+            req: 0,
+            item: None,
+            state: State::Ready(Err(String::new())),
+            before: None,
+            since: Instant::now(),
             reset_scroll: true,
+        }
+    }
+
+    pub fn shows(&self, entry: Option<&Entry>) -> bool {
+        match (&self.item, entry) {
+            (None, None) => true,
+            (Some(item), Some(e)) => {
+                item.path == e.path && item.is_dir == e.is_dir && item.size == e.size && item.modified == e.modified
+            }
+            _ => false,
+        }
+    }
+
+    /// Show another item. A file waits for `start`; a folder has nothing to load.
+    pub fn set(&mut self, req: u64, entry: Option<&Entry>) {
+        self.req = req;
+        self.item = entry.map(|e| Item {
+            path: e.path.clone(),
+            name: e.name.clone(),
+            is_dir: e.is_dir,
+            size: e.size,
+            modified: e.modified,
+        });
+        let loads = entry.is_some_and(|e| !e.is_dir);
+        let next = if loads { State::Waiting } else { State::Ready(Err(String::new())) };
+        if let State::Ready(shown) = std::mem::replace(&mut self.state, next) {
+            self.before = shown.ok().filter(|_| loads);
+            self.since = Instant::now();
+        } else if !loads {
+            self.before = None;
         }
     }
 
     /// The caller starts a waiting request only when the previous worker has finished.
     pub fn start(&mut self, bg: Bg) -> bool {
-        if !matches!(self.state, State::Waiting) {
+        let (State::Waiting, Some(item)) = (&self.state, &self.item) else {
             return false;
-        }
+        };
         let req = self.req;
-        let path = self.path.clone();
+        let path = item.path.clone();
         match std::thread::Builder::new()
             .name("preview".into())
             .spawn(move || {
@@ -78,70 +127,75 @@ impl Preview {
             Content::Text { text, truncated } => Content::Text { text, truncated },
         });
         self.state = State::Ready(result);
+        self.before = None;
+        self.reset_scroll = true;
     }
 
-    /// Returns true if the Close button was clicked.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
-        let screen = ui.ctx().content_rect().size();
-        let width = (screen.x - 48.0).clamp(1.0, 820.0);
-        let height = (screen.y - 112.0).clamp(1.0, 650.0);
-        ui.set_width(width);
-        let (_, close) = egui::Sides::new().shrink_left().show(
-            ui,
-            |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&self.name).strong()).truncate())
-                    .on_hover_text(self.path.display().to_string());
-            },
-            |ui| ui.button("Close").clicked(),
-        );
-        ui.separator();
-        match &self.state {
-            State::Waiting | State::Loading => {
-                ui.label("Loading preview…");
-            }
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        // A panel is as wide as what is in it: fill it, or it would change with every item.
+        ui.set_min_width(ui.available_width());
+        let Some(item) = &self.item else { return };
+        ui.add(egui::Label::new(egui::RichText::new(&item.name).strong()).truncate())
+            .on_hover_text(item.path.display().to_string());
+        let modified = crate::fsx::format_time(item.modified);
+        let kind = if item.is_dir { "Folder".to_string() } else { crate::fsx::human_size(item.size) };
+        let details = if modified.is_empty() { kind } else { format!("{kind}  ·  {modified}") };
+        ui.add(egui::Label::new(egui::RichText::new(details).weak().size(12.0)).truncate());
+        ui.add_space(6.0);
+
+        let content = match &self.state {
+            State::Ready(Ok(content)) => content,
             State::Ready(Err(message)) => {
-                ui.label(message);
+                if !message.is_empty() {
+                    ui.weak(message);
+                }
+                return;
             }
-            State::Ready(Ok(Content::Raster { image, pdf })) => {
+            State::Waiting | State::Loading => {
+                let wait = KEEP.saturating_sub(self.since.elapsed());
+                if wait.is_zero() {
+                    self.before = None;
+                    ui.weak("Loading…");
+                    return;
+                }
+                ui.ctx().request_repaint_after(wait);
+                let Some(before) = &self.before else { return };
+                before
+            }
+        };
+        match content {
+            Content::Raster { image, pdf } => {
                 if *pdf {
                     ui.weak("Page 1");
                 }
-                ui.vertical_centered(|ui| {
-                    ui.add(
-                        egui::Image::new(egui::load::SizedTexture::from_handle(image))
-                            .max_size(egui::vec2(width, height)),
-                    );
-                });
+                // Never larger than the picture itself: a small icon stays sharp.
+                ui.add(
+                    egui::Image::new(egui::load::SizedTexture::from_handle(image))
+                        .fit_to_original_size(1.0)
+                        .max_size(ui.available_size()),
+                );
             }
-            State::Ready(Ok(Content::Text { text, truncated })) => {
+            Content::Text { text, truncated } => {
                 if *truncated {
                     ui.weak("Showing the first 64 KiB");
                 }
                 if text.is_empty() {
                     ui.weak("Empty file");
-                } else {
-                    let mut scroll = egui::ScrollArea::vertical()
-                        .id_salt("preview_text")
-                        .max_height(height)
-                        .auto_shrink([false, true]);
-                    if std::mem::take(&mut self.reset_scroll) {
-                        scroll = scroll.vertical_scroll_offset(0.0);
-                    }
-                    scroll.show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(text).monospace())
-                                .wrap()
-                                .selectable(true),
-                        );
-                    });
+                    return;
                 }
+                let mut scroll = egui::ScrollArea::vertical().id_salt("preview_text").auto_shrink([false, false]);
+                if std::mem::take(&mut self.reset_scroll) {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(12.0)).wrap());
+                });
             }
         }
-        close
     }
 }
 
-pub fn shortcut_modifiers(modifiers: Modifiers) -> bool {
+fn shortcut_modifiers(modifiers: Modifiers) -> bool {
     modifiers.matches_exact(Modifiers::CTRL)
         || (cfg!(target_os = "macos") && modifiers.matches_exact(Modifiers::MAC_CMD))
 }
@@ -196,7 +250,7 @@ fn load(path: &Path) -> LoadResult {
     }
     read_text(path)
         .map_err(|err| format!("Could not read file. {err}"))?
-        .ok_or_else(|| "Preview supports images, PDFs, and UTF-8 or UTF-16 text.".into())
+        .ok_or_else(|| "No preview".into())
 }
 
 fn read_text(path: &Path) -> std::io::Result<Option<Content<ColorImage>>> {
@@ -354,11 +408,14 @@ mod tests {
             };
             let [w, h] = image.size;
             assert_eq!([w, h], [RASTER_EDGE as usize, RASTER_EDGE as usize / 2]);
-            let center = image.pixels[h / 2 * w + w / 2];
-            assert!(
-                center.r() > 200 && center.g() < 50 && center.b() < 50,
-                "center was {center:?}"
-            );
+            // The page fills the picture: it is red in the middle and out towards a corner.
+            for (x, y) in [(w / 2, h / 2), (w / 8, h / 8)] {
+                let pixel = image.pixels[y * w + x];
+                assert!(
+                    pixel.r() > 200 && pixel.g() < 50 && pixel.b() < 50,
+                    "{x},{y} of {w}x{h} was {pixel:?}"
+                );
+            }
         }
     }
 }

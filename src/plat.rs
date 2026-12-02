@@ -25,12 +25,13 @@ pub const FWD_KEY: &str = "Ctrl+]";
 pub const FWD_KEY: &str = "Alt+→";
 
 #[cfg(target_os = "macos")]
-pub const DELETE_KEY: &str = "Ctrl+⌫";
+pub const DELETE_KEY: &str = "Ctrl+Backspace";
 #[cfg(not(target_os = "macos"))]
 pub const DELETE_KEY: &str = "Del";
 
 /// Shortcut labels are written Windows-style ("Ctrl+Shift+C"); on macOS they
-/// become the usual symbols ("⇧⌘C").
+/// become the usual symbols ("⇧⌘C"). Keys whose Mac symbol the UI font cannot draw
+/// (⌫ ⌦ ⎋ ⇥) are named in words instead, as on the keyboard: "⌘Delete", "Esc", "Tab".
 pub fn keys(s: &str) -> String {
     if !cfg!(target_os = "macos") {
         return s.to_string();
@@ -57,11 +58,9 @@ pub fn keys(s: &str) -> String {
             let mut ordered: Vec<char> = mods.chars().collect();
             ordered.sort_by_key(|c| "⌃⌥⇧⌘".find(*c).unwrap_or(9));
             let rest = match rest {
-                "Backspace" => "⌫",
-                "Delete" | "Del" => "⌦",
+                "Backspace" => "Delete",
+                "Delete" | "Del" => "Fwd Delete",
                 "Enter" => "↩",
-                "Esc" => "⎋",
-                "Tab" => "⇥",
                 r => r,
             };
             format!("{}{}", ordered.into_iter().collect::<String>(), rest)
@@ -72,7 +71,7 @@ pub fn keys(s: &str) -> String {
 
 pub fn help() -> Vec<(String, String)> {
     let clipboard = format!("Copy / cut / paste files, also to and from {FILE_BROWSER} and other apps");
-    let undo = format!("Undo the last copy, move, rename, new folder or move to the {TRASH}");
+    let undo = format!("Undo / redo the last copy, move, rename, new folder or move to the {TRASH}");
     let mut v: Vec<(&str, &str)> = vec![
         ("↑ ↓ PgUp PgDn Home End", "Move (Shift extends selection)"),
         ("Enter / double-click", "Open folder or file"),
@@ -91,19 +90,27 @@ pub fn help() -> Vec<(String, String)> {
         ("Ctrl+A", "Select all"),
         ("Ctrl+F", "Filter this folder"),
         ("Ctrl+Shift+F", "Search subfolders"),
-        ("Ctrl+P", "Go to folder"),
+        (
+            "Ctrl+P",
+            if cfg!(target_os = "macos") {
+                "Go to folder (⌥↩ copies the selection there, ⌘↩ moves it)"
+            } else {
+                "Go to folder (Ctrl+Enter copies the selection there, Shift+Enter moves it)"
+            },
+        ),
         ("Ctrl+D", "Add folder to Favorites (right-click a favorite to remove, drag to reorder)"),
         ("Ctrl+L", "Edit path"),
         ("Ctrl+C / Ctrl+X / Ctrl+V", &clipboard),
-        ("Ctrl+Z", &undo),
+        ("Ctrl+Z / Ctrl+Shift+Z", &undo),
         ("F2", "Rename"),
         ("Ctrl+Shift+N", "New folder"),
         ("Ctrl+T / Ctrl+W", "New tab / close tab in the active pane"),
-        ("Ctrl+Tab / Ctrl+1…9", "Next tab / go to tab in the active pane"),
+        // On the Mac it is the Control key that cycles tabs (⌘Tab switches apps).
+        (if cfg!(target_os = "macos") { "⌃Tab / Ctrl+1…9" } else { "Ctrl+Tab / Ctrl+1…9" }, "Next tab / go to tab in the active pane"),
         ("Ctrl+Enter, middle-click", "Open folder in new tab"),
         ("(just type)", "Filter this folder; ↑↓ to pick, Enter to open"),
         ("Ctrl+G", "List / gallery view"),
-        ("Ctrl+I", "Open or close file preview"),
+        ("Ctrl+I", "Show or hide the preview panel"),
         ("Ctrl+- / Ctrl+0", "Make the display smaller / reset display scale"),
         ("Ctrl+\\", "Toggle dual pane"),
         ("Ctrl+B", "Show or hide the sidebar"),
@@ -112,9 +119,9 @@ pub fn help() -> Vec<(String, String)> {
         (
             "Drag files",
             if cfg!(target_os = "macos") {
-                "Onto a folder, a tab, a sidebar place or the other pane: move them there (⌥ copies, Esc cancels)"
+                "Onto a folder, a tab, a sidebar place or the other pane: move them there (⌥ copies, Esc cancels, holding opens it)"
             } else {
-                "Onto a folder, a tab, a sidebar place or the other pane: move them there (Ctrl copies, Esc cancels)"
+                "Onto a folder, a tab, a sidebar place or the other pane: move them there (Ctrl copies, Esc cancels, holding opens it)"
             },
         ),
         ("Drag a tab", "To the other pane: move it there"),

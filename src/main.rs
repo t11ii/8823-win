@@ -37,7 +37,7 @@ fn app_viewport() -> eframe::egui::ViewportBuilder {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title(title)
         .with_inner_size([1100.0, 700.0])
-        .with_min_inner_size([520.0, 320.0])
+        .with_min_inner_size(app::MIN_SIZE)
         .with_drag_and_drop(true);
     viewport.icon = app_icon();
     viewport
