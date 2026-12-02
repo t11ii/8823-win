@@ -128,6 +128,28 @@ fn ttc_face_count(b: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
+    /// Shortcut labels are full of symbols (⌘ ⇧ ↩ …). One that no loaded font can draw shows
+    /// as an empty box, as ⌫ did in the Mac's menus.
+    #[test]
+    fn every_shortcut_label_can_be_drawn() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut labels: Vec<String> = crate::plat::help().into_iter().flat_map(|(keys, what)| [keys, what]).collect();
+        for keys in [crate::plat::DELETE_KEY, crate::plat::BACK_KEY, crate::plat::FWD_KEY, "Ctrl+Shift+Alt+Enter", "Esc", "Tab", "Delete"] {
+            labels.push(crate::plat::keys(keys));
+        }
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                let font = egui::FontId::proportional(12.0);
+                for label in &labels {
+                    for ch in label.chars() {
+                        assert!(fonts.has_glyph(&font, ch), "no glyph for {ch:?} in {label:?}");
+                    }
+                }
+            });
+        }).drop_without_applying_deltas();
+    }
+
     #[test]
     fn bundled_font_aligns_fullwidth_and_halfwidth_text() {
         let ctx = egui::Context::default();

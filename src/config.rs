@@ -1,4 +1,5 @@
-//! Small per-user settings, kept as plain text so they are easy to read, edit and back up.
+//! Small per-user settings, kept as plain text so they are easy to read, edit and back up:
+//! the favourites, the display scale, and how the window was left (`session.txt`).
 //!
 //! Folder: `%APPDATA%\8823` on Windows, `~/Library/Application Support/8823` on macOS,
 //! `$XDG_CONFIG_HOME/8823` (or `~/.config/8823`) elsewhere. `CONFIG_8823` overrides it.
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 
 const FAVORITES: &str = "favorites.txt";
 const UI_ZOOM: &str = "uiZoom.txt";
+const SESSION: &str = "session.txt";
 
 pub fn dir() -> PathBuf {
     if let Some(d) = std::env::var_os("CONFIG_8823").filter(|d| !d.is_empty()) {
@@ -75,6 +77,15 @@ pub fn load_ui_zoom() -> f32 {
 
 pub fn save_ui_zoom(zoom: f32) -> std::io::Result<()> {
     save_setting(UI_ZOOM, &format!("{zoom}\n"))
+}
+
+/// How the window was left: panes, tabs and view switches, as written by `App::session_text`.
+pub fn load_session() -> Option<String> {
+    std::fs::read_to_string(dir().join(SESSION)).ok()
+}
+
+pub fn save_session(text: &str) -> std::io::Result<()> {
+    save_setting(SESSION, text)
 }
 
 /// Replace the setting only after the new contents have been written.

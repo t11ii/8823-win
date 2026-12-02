@@ -1,6 +1,6 @@
 [package]
 name = "app8823"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "A fast, keyboard-driven file manager for Windows with first-class Japanese support"
 license = "MIT"
@@ -13,7 +13,6 @@ path = "src/main.rs"
 eframe = { version = "0.37", default-features = false, features = ["glow", "clipboard", "x11"] }
 unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-trash = "5"
 open = "5"
 # Thumbnails (src/osimg) use the OS codecs for JPEG, BMP... on Windows and macOS and this
 # crate for the formats it decodes faster there. PNG is also the window icon.
@@ -28,6 +27,10 @@ raw-window-handle = "0.6"
 version = "0.25"
 default-features = false
 features = ["gif"]
+
+# The Mac's Trash is used directly (src/fsx.rs), which also tells where an item went.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash = "5"
 
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 # Other platforms decode every thumbnail with the image crate.
@@ -49,7 +52,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 # Same versions eframe already uses.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSGeometry", "NSString", "NSURL", "NSObject", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSFileManager", "NSGeometry", "NSString", "NSURL", "NSObject", "NSValue"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphicsContext", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
 
 [profile.release]

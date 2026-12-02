@@ -40,7 +40,7 @@ pub const DARK: Pal = Pal {
     sel: rgb(0x26406B),
     sel_inactive: rgb(0x262C39),
     hover: rgb(0x1F232C),
-    stripe: rgb(0x1A1C23),
+    stripe: rgb(0x1B1E25),
     folder: rgb(0xEDBB55),
     folder_back: rgb(0xC9952F),
 };
@@ -57,7 +57,7 @@ pub const LIGHT: Pal = Pal {
     sel: rgb(0xD6E4FF),
     sel_inactive: rgb(0xE9ECF1),
     hover: rgb(0xF0F2F6),
-    stripe: rgb(0xFAFBFC),
+    stripe: rgb(0xF8F9FB),
     folder: rgb(0xF0B840),
     folder_back: rgb(0xD39A22),
 };

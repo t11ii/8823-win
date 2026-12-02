@@ -64,8 +64,9 @@ pub struct Pane {
     /// Where the pointer is while it drags files over the window. Set by the app.
     pub drag_pos: Option<egui::Pos2>,
     /// The folder under that pointer, a place to drop the files, and where it is drawn:
-    /// a folder in the list or a part of the address bar. Found anew each time the pane is drawn.
-    pub drop_at: Option<(PathBuf, Rect)>,
+    /// a folder in the list or a part of the address bar. `true` for one in the list, which
+    /// opens when the files are held over it. Found anew each time the pane is drawn.
+    pub drop_at: Option<(PathBuf, Rect, bool)>,
 }
 
 /// Things a pane asks the app to do; applied after the frame's UI is built.
@@ -75,7 +76,8 @@ pub enum Action {
     OpenCursor(usize),
     #[cfg(windows)]
     OpenWith(PathBuf),
-    Preview(PathBuf),
+    /// Open the preview panel.
+    Preview,
     Up(usize),
     Back(usize),
     Forward(usize),
@@ -87,6 +89,8 @@ pub enum Action {
     Paste(usize, bool),
     /// Take the latest file operation back.
     Undo,
+    /// Do the operation again that was taken back last.
+    Redo,
     Delete(usize, bool),
     StartRename(usize),
     CommitRename(usize, PathBuf, String),
@@ -163,12 +167,6 @@ impl Pane {
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
         self.view.get(self.cursor).map(|&i| &self.entries[i])
-    }
-
-    fn preview_cursor(&self, out: &mut Vec<Action>) {
-        if let Some(entry) = self.cursor_entry().filter(|entry| !entry.is_dir) {
-            out.push(Action::Preview(entry.path.clone()));
-        }
     }
 
     /// Selected entries, or the entry under the cursor when nothing is selected.
@@ -303,8 +301,7 @@ impl Pane {
             let mut keys = Vec::new();
             for e in &i.events {
                 match e {
-                    egui::Event::Key { key, pressed: true, repeat, modifiers, .. } =>
-                        keys.push((*key, *repeat, *modifiers)),
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => keys.push((*key, *modifiers)),
                     // ⌘/Ctrl+C/X/V (and Shift+Del, Ctrl/Shift+Ins on Windows) arrive as
                     // clipboard events instead of key events (see `clip.rs`).
                     egui::Event::Copy => out.push(Action::Copy(id)),
@@ -317,7 +314,7 @@ impl Pane {
             keys
         });
         let pr = self.per_row.max(1) as isize;
-        for (k, repeat, m) in ev {
+        for (k, m) in ev {
             let c = self.cursor as isize;
             // macOS Finder conventions, checked first so they win over the generic bindings.
             #[cfg(target_os = "macos")]
@@ -374,7 +371,6 @@ impl Pane {
                     }
                 }
                 Key::Enter => out.push(Action::OpenCursor(id)),
-                Key::I if !repeat && crate::preview::shortcut_modifiers(m) => self.preview_cursor(out),
                 Key::Backspace => out.push(Action::Up(id)),
                 Key::ArrowLeft if m.alt => out.push(Action::Back(id)),
                 Key::ArrowRight if m.alt => out.push(Action::Forward(id)),
@@ -392,6 +388,8 @@ impl Pane {
                 Key::X if m.command => out.push(Action::Cut(id)),
                 Key::V if m.command => out.push(Action::Paste(id, false)),
                 Key::Z if m.command && !m.shift => out.push(Action::Undo),
+                Key::Z if m.command => out.push(Action::Redo),
+                Key::Y if m.command && !cfg!(target_os = "macos") => out.push(Action::Redo),
                 Key::N if m.command && m.shift => out.push(Action::NewFolder(id)),
                 Key::F2 => out.push(Action::StartRename(id)),
                 Key::F5 => out.push(Action::Refresh(id)),
@@ -591,7 +589,7 @@ impl Pane {
                                 }
                                 // Dragged files can be dropped on a folder of the path.
                                 if self.drag_pos.is_some_and(|pos| r.rect.contains(pos) && inner.contains(pos)) {
-                                    self.drop_at = Some((p.to_path_buf(), r.rect.expand2(vec2(3.0, 1.0)).intersect(bar)));
+                                    self.drop_at = Some((p.to_path_buf(), r.rect.expand2(vec2(3.0, 1.0)).intersect(bar), false));
                                 }
                             }
                         });
@@ -600,7 +598,7 @@ impl Pane {
 
             let fid = ui.make_persistent_id("filter");
             // While typing in the filter: ↑/↓ move through the list, Enter opens,
-            // Ctrl+I previews the cursor, and Esc clears.
+            // and Esc clears.
             if ui.memory(|m| m.has_focus(fid)) {
                 let (up, down) = ui.input_mut(|i| {
                     (i.consume_key(egui::Modifiers::NONE, Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, Key::ArrowDown))
@@ -613,7 +611,6 @@ impl Pane {
                 }
             }
             let focused = ui.memory(|m| m.has_focus(fid));
-            let preview = focused && ui.input_mut(crate::preview::consume_shortcut);
             let (frect, _) = ui.allocate_exact_size(vec2(filter_w, bar_h), Sense::hover());
             ui.painter().rect_filled(frect, 6.0, pal.surface);
             if focused || !self.filter.is_empty() {
@@ -655,9 +652,6 @@ impl Pane {
                 self.rebuild_view(show_hidden);
                 self.cursor = 0;
                 self.scroll_to_cursor = true;
-            }
-            if preview {
-                self.preview_cursor(out);
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 out.push(Action::Activate(id));
@@ -770,6 +764,10 @@ impl Pane {
 
         // Selection and hover are drawn as rounded pills, slightly inset from the pane edge.
         let pill = rect.shrink2(vec2(2.0, 1.0));
+        // Every other row is a shade apart, so the eye can follow one across a wide window.
+        if vi % 2 == 1 {
+            painter.rect_filled(pill, 5.0, pal.stripe);
+        }
         if is_sel {
             painter.rect_filled(pill, 5.0, if active { pal.sel } else { pal.sel_inactive });
         } else if resp.hovered() {
@@ -866,7 +864,7 @@ impl Pane {
         let is_dir = self.entries[ei].is_dir;
         // Dragged files can be dropped on a folder.
         if is_dir && self.drag_pos.is_some_and(|pos| resp.rect.contains(pos) && ui.clip_rect().contains(pos)) {
-            self.drop_at = Some((self.entries[ei].path.clone(), resp.rect.intersect(ui.clip_rect())));
+            self.drop_at = Some((self.entries[ei].path.clone(), resp.rect.intersect(ui.clip_rect()), true));
         }
         if resp.clicked() || resp.secondary_clicked() {
             out.push(Action::Activate(id));
@@ -927,7 +925,10 @@ impl Pane {
                 out.push(Action::OpenWith(path.clone()));
             }
             if !is_dir && ui.button(format!("Preview\t{}", k("Ctrl+I"))).clicked() {
-                out.push(Action::Preview(path.clone()));
+                // The panel shows the item under the cursor.
+                self.cursor = vi;
+                self.anchor = vi;
+                out.push(Action::Preview);
             }
             if is_dir && ui.button(format!("Open in new tab\t{}", k("Ctrl+Enter"))).clicked() {
                 out.push(Action::OpenInNewTab(id, path.clone()));

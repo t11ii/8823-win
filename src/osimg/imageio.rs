@@ -79,6 +79,7 @@ unsafe extern "C" {
     fn CGContextSetRGBFillColor(ctx: Ref, red: f64, green: f64, blue: f64, alpha: f64);
     fn CGContextFillRect(ctx: Ref, rect: CGRect);
     fn CGContextConcatCTM(ctx: Ref, transform: CGAffineTransform);
+    fn CGContextScaleCTM(ctx: Ref, sx: f64, sy: f64);
     fn CGContextClipToRect(ctx: Ref, rect: CGRect);
     fn CGContextDrawPDFPage(ctx: Ref, page: Ref);
 }
@@ -172,7 +173,12 @@ pub fn pdf_preview(path: &Path, max: u32) -> Option<ColorImage> {
         bitmap(w, h, |ctx, rect| {
             CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
             CGContextFillRect(ctx, rect);
-            let transform = CGPDFPageGetDrawingTransform(page, PDF_CROP_BOX, rect, 0, true);
+            // The drawing transform turns the page upright but never enlarges it: asked to
+            // fill the bitmap, it leaves an A4 page small in the middle. So it lays the page
+            // out at its own size, and the scale to the bitmap is ours.
+            let natural = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width, height } };
+            CGContextScaleCTM(ctx, rect.size.width / width, rect.size.height / height);
+            let transform = CGPDFPageGetDrawingTransform(page, PDF_CROP_BOX, natural, 0, true);
             CGContextConcatCTM(ctx, transform);
             CGContextClipToRect(ctx, bounds);
             CGContextDrawPDFPage(ctx, page);
