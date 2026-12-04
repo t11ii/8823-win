@@ -114,6 +114,7 @@ pub struct App {
     pacer: crate::pace::Pacer,
     /// The last drag of files out of the window (see `dragout.rs`).
     drag_out: Option<DragOut>,
+    start_os_drag: fn(&eframe::Frame, &[PathBuf], &egui::Context) -> bool,
     /// Where each pane was last drawn (the second one only in dual-pane view).
     pane_rects: [egui::Rect; 2],
     /// Files being dragged inside the window.
@@ -283,6 +284,7 @@ impl App {
             font,
             pacer: crate::pace::Pacer::new(),
             drag_out: None,
+            start_os_drag: crate::dragout::start,
             pane_rects: [egui::Rect::NOTHING; 2],
             file_drag: None,
             drop_zones: Vec::new(),
@@ -1124,8 +1126,11 @@ impl App {
 
     /// Hand the files to the OS as a drag that can leave the window (see `dragout.rs`).
     fn start_drag_out(&mut self, frame: &eframe::Frame, paths: Vec<PathBuf>) {
-        crate::dragout::start(frame, &paths);
-        self.drag_out = Some(DragOut { paths, released: None });
+        if (self.start_os_drag)(frame, &paths, &self.ctx) {
+            self.drag_out = Some(DragOut { paths, released: None });
+        } else {
+            self.status = "Could not start the file drag".into();
+        }
     }
 
     /// The pane under the pointer.
@@ -1208,7 +1213,7 @@ impl App {
         let drag = self.file_drag.as_mut().unwrap();
         if !inside {
             drag.live = false;
-            let paths = drag.paths.clone();
+            let paths = std::mem::take(&mut drag.paths);
             self.start_drag_out(frame, paths);
             return;
         }
@@ -1277,20 +1282,23 @@ impl App {
     /// After a drag out: when the button is up, reload if the target moved files away, and
     /// forget the drag a little later (it is kept briefly to ignore a drop back onto us).
     fn drag_out_tick(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.drag_out else { return };
+        let Some(d) = &self.drag_out else { return };
         match d.released {
-            None if !ctx.input(|i| i.pointer.any_down()) => {
-                d.released = Some(std::time::Instant::now());
-                if d.paths.iter().any(|p| !p.exists()) {
-                    for p in 0..if self.dual { 2 } else { 1 } {
-                        self.load(p);
-                    }
-                }
-                ctx.request_repaint_after(std::time::Duration::from_secs(3));
-            }
+            None if !ctx.input(|i| i.pointer.any_down()) => self.finish_drag_out(ctx),
             Some(t) if t.elapsed().as_secs() >= 3 => self.drag_out = None,
             _ => {}
         }
+    }
+
+    fn finish_drag_out(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.drag_out.as_mut().filter(|d| d.released.is_none()) else { return };
+        d.released = Some(std::time::Instant::now());
+        if d.paths.iter().any(|p| !p.exists()) {
+            for p in 0..if self.dual { 2 } else { 1 } {
+                self.load(p);
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(3));
     }
 
     fn apply(&mut self, a: Action, frame: &eframe::Frame) {
@@ -1942,6 +1950,17 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(windows)]
+        if let Some(ok) = crate::dragout::win::take_result() {
+            crate::dragout::finish_pointer(ctx, raw);
+            self.file_drag = None;
+            if ok {
+                self.finish_drag_out(ctx);
+            } else {
+                self.drag_out = None;
+                self.status = "Could not start the file drag".into();
+            }
+        }
         if crate::clip::OWN_SHORTCUTS {
             crate::clip::shortcuts_to_events(&mut raw.events, crate::clip::text);
         }
@@ -2144,10 +2163,14 @@ fn dialog_title(ui: &mut egui::Ui, text: &str) {
 fn drag_label(ui: &egui::Ui, pointer: egui::Pos2, text: &str) {
     let pal = theme::pal(ui);
     let galley = theme::elided(ui, text, egui::FontId::proportional(12.0), pal.strong, 260.0);
-    let rect = egui::Rect::from_min_size(pointer + egui::vec2(14.0, 16.0), galley.size() + egui::vec2(16.0, 10.0));
-    // Near the right or bottom edge of the window, stay inside it.
-    let room = ui.ctx().content_rect().shrink(4.0).max - rect.max;
-    let rect = rect.translate(room.min(egui::Vec2::ZERO));
+    let size = galley.size() + egui::vec2(16.0, 10.0);
+    let bounds = ui.ctx().content_rect().shrink(4.0);
+    let pointer = bounds.clamp(pointer);
+    // Leave half of the remaining space between the label and the far edge. This
+    // lets the label slide behind the pointer as space runs out, without pinning it.
+    let far = pointer + (bounds.max - pointer) * 0.5;
+    let origin = (pointer + egui::vec2(14.0, 16.0)).min(far - size).max(bounds.min);
+    let rect = egui::Rect::from_min_size(origin, size);
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag-label")));
     painter.rect_filled(rect, 6.0, pal.surface);
     painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
@@ -2875,8 +2898,54 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_external_handoff_does_not_swallow_the_next_drop() {
+        let mut t = TwoPanes::new("drag-out-failed", &["file.txt"]);
+        let item = t.item("file.txt");
+        let outside = egui::pos2(1120.0, item.y);
+        t.drag(item, outside, egui::Modifiers::NONE);
+        // This headless window has no native handle that can accept a drag.
+        assert!(t.app.drag_out.is_none(), "a failed native start is not an active OS drag");
+        t.release(outside, egui::Modifiers::NONE);
+        let other = t.app.pane_rects[1].center();
+        t.drag(item, other, egui::Modifiers::NONE);
+        t.release(other, egui::Modifiers::NONE);
+        assert_eq!(TwoPanes::names(&t.right), ["file.txt"]);
+    }
+
+    #[test]
+    fn drag_feedback_keeps_moving_at_the_right_and_bottom_edges() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 700.0));
+        let label_at = |x, y| {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let frame = ctx.run_ui(input, |ui| drag_label(ui, egui::pos2(x, y), "report.txt"));
+            let pos = text_in(&frame.shapes, "report.txt").expect("visible drag label");
+            frame.drop_without_applying_deltas();
+            pos
+        };
+        let a = label_at(1072.0, 675.0);
+        let b = label_at(1092.0, 695.0);
+        assert!(b.x > a.x && b.y > a.y, "feedback stopped following the pointer: {a:?} to {b:?}");
+        assert!(screen.contains(b));
+    }
+
+    #[test]
+    fn a_fast_drag_can_leave_before_the_next_frame() {
+        let mut t = TwoPanes::new("drag-out-fast", &["move.txt"]);
+        t.app.start_os_drag = |_, _, _| true;
+        let from = t.item("move.txt");
+        let none = egui::Modifiers::NONE;
+        t.draw(vec![egui::Event::PointerMoved(from), button(from, true)], none);
+        // Both events can arrive between redraws while the mouse button is still held.
+        t.draw(vec![egui::Event::PointerMoved(egui::pos2(1120.0, from.y)), egui::Event::PointerGone], none);
+        let drag = t.app.drag_out.as_ref().expect("the selected file should reach the OS on this frame");
+        assert_eq!(drag.paths, [t.left.join("move.txt")]);
+    }
+
+    #[test]
     fn a_file_drag_that_leaves_the_window_is_handed_to_the_os() {
         let mut t = TwoPanes::new("drag-out", &["メモ.txt"]);
+        t.app.start_os_drag = |_, _, _| true;
         let item = t.item("メモ.txt");
         let over = t.app.pane_rects[1].center();
         t.drag(item, egui::pos2(1100.0, 400.0), egui::Modifiers::NONE);

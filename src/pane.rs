@@ -893,7 +893,9 @@ impl Pane {
         // Dragging an item takes the selection along (just this item if it is not selected).
         // Wait for real movement: egui also calls a long still press a drag.
         if resp.dragged_by(egui::PointerButton::Primary) {
-            let moved = ui.input(|i| match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+            // A move and a window-leave can arrive in the same frame. interact_pos keeps
+            // that move long enough to hand the file to the OS.
+            let moved = ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
                 (Some(a), Some(b)) => a.distance(b) > 6.0,
                 _ => false,
             });

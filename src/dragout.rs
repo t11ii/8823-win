@@ -5,17 +5,38 @@
 //! - Windows: a shell data object for the files (the same kind Explorer hands out, so every
 //!   app that accepts files from Explorer accepts these) and `SHDoDragDrop`, which also draws
 //!   the usual drag image and lets the drop target pick copy / move / link with Ctrl and Shift
-//!   exactly as with Explorer. It runs a modal loop until the drop.
+//!   exactly as with Explorer. Its modal loop starts after the handoff frame has been painted.
 //! - macOS: an `NSDraggingSession` with one file URL per item and the Finder icon as the image.
 //!
-//! The OS keeps the mouse-button release for itself, so egui would think the button is still
-//! held after the drop. Each platform posts a synthetic release to our own window afterwards.
+//! The native drag can consume the mouse-up. Each platform returns the release to the app.
 
 use std::path::PathBuf;
 
-/// Start an OS drag of `paths` from the window of `frame`. Returns false when nothing started
-/// (unsupported platform or window, or no usable path).
-pub fn start(frame: &eframe::Frame, paths: &[PathBuf]) -> bool {
+#[cfg(any(windows, test))]
+pub fn finish_pointer(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    use egui::{Event, PointerButton::Primary};
+
+    // winit can report CursorLeft before the mouse-up. egui-winit then has no
+    // position for the release and discards it. End the old press before new input.
+    let last_press = ctx.input(|i| {
+        let pos = i.pointer.interact_pos().or(i.pointer.press_origin())?;
+        i.pointer.primary_down().then_some((pos, i.modifiers))
+    });
+    let Some((pos, modifiers)) = last_press else { return };
+    let next_button = raw.events.iter().find_map(|e| match e {
+        Event::PointerButton { button: Primary, pressed, .. } => Some(*pressed),
+        _ => None,
+    });
+    if next_button != Some(false) {
+        let up = Event::PointerButton { pos, button: Primary, pressed: false, modifiers };
+        raw.events.splice(..0, [up, Event::PointerGone]);
+    }
+}
+
+/// Request an OS drag from this window. Windows runs it on the UI thread's message queue.
+pub fn start(frame: &eframe::Frame, paths: &[PathBuf], ctx: &egui::Context) -> bool {
+    #[cfg(not(windows))]
+    let _ = ctx;
     if paths.is_empty() {
         return false;
     }
@@ -25,7 +46,7 @@ pub fn start(frame: &eframe::Frame, paths: &[PathBuf]) -> bool {
         let Ok(handle) = frame.window_handle() else { return false };
         match handle.as_raw() {
             #[cfg(windows)]
-            RawWindowHandle::Win32(h) => win::start(h.hwnd.get() as _, paths),
+            RawWindowHandle::Win32(h) => win::post(h.hwnd.get() as _, paths, ctx),
             #[cfg(target_os = "macos")]
             RawWindowHandle::AppKit(h) => mac::start(h.ns_view.as_ptr(), paths),
             _ => false,
@@ -39,21 +60,74 @@ pub fn start(frame: &eframe::Frame, paths: &[PathBuf]) -> bool {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
 
     use crate::clip::win::hdrop;
-    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, POINT, S_OK};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, S_OK};
     use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
-    use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleInitialize};
+    use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, VK_ESCAPE, VK_LBUTTON};
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFindLastID, ILFree, SHCreateDataObject, SHDoDragDrop};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_LBUTTONUP};
-    use windows_sys::core::GUID;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PostMessageW, RegisterWindowMessageW};
+    use windows_sys::core::{GUID, w};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    struct Request {
+        hwnd: HWND,
+        paths: Vec<PathBuf>,
+        ctx: egui::Context,
+    }
+
+    thread_local! {
+        static PENDING: RefCell<Option<Request>> = const { RefCell::new(None) };
+        static FINISHED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    fn drag_message() -> u32 {
+        static ID: OnceLock<u32> = OnceLock::new();
+        *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("8823.StartFileDrag")) })
+    }
+
+    pub(super) fn post(hwnd: HWND, paths: &[PathBuf], ctx: &egui::Context) -> bool {
+        let message = drag_message();
+        PENDING.with_borrow_mut(|slot| {
+            if slot.is_some() || message == 0 || unsafe { PostMessageW(hwnd, message, 0, 0) } == 0 {
+                return false;
+            }
+            // The UI thread cannot dispatch this message until this frame returns.
+            *slot = Some(Request { hwnd, paths: paths.to_vec(), ctx: ctx.clone() });
+            true
+        })
+    }
+
+    pub fn install(builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>) {
+        let message = drag_message();
+        builder.with_msg_hook(move |raw| {
+            // winit passes a MSG valid for the duration of this callback.
+            let msg = unsafe { &*raw.cast::<MSG>() };
+            if message == 0 || msg.message != message {
+                return false;
+            }
+            let request = PENDING.with_borrow_mut(|slot| slot.take_if(|r| r.hwnd == msg.hwnd));
+            let Some(request) = request else { return false };
+            let held = unsafe { GetKeyState(VK_LBUTTON.into()) < 0 && GetKeyState(VK_ESCAPE.into()) >= 0 };
+            let ok = !held || start(request.hwnd, &request.paths);
+            FINISHED.set(Some(ok));
+            request.ctx.request_repaint();
+            true
+        });
+    }
+
+    pub fn take_result() -> Option<bool> {
+        FINISHED.take()
+    }
 
     const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 
@@ -92,12 +166,9 @@ mod win {
         }
     }
 
-    pub fn start(hwnd: HWND, paths: &[PathBuf]) -> bool {
+    fn start(hwnd: HWND, paths: &[PathBuf]) -> bool {
         unsafe {
-            // winit has already initialised OLE on this thread for drops into the window;
-            // this only bumps the count (S_FALSE) and is never undone, like winit's.
-            OleInitialize(null());
-
+            // winit initialized OLE on this thread when it registered the window as a drop target.
             let items = Pidls(paths.iter().map(|p| ILCreateFromPathW(wide(p).as_ptr())).collect());
             if items.0.is_empty() || items.0.iter().any(|p| p.is_null()) {
                 return false;
@@ -130,16 +201,14 @@ mod win {
             }
 
             let mut effect = 0;
-            SHDoDragDrop(hwnd, obj, null_mut(), DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
+            // winit captured the initial press for the in-window drag. OLE now
+            // owns mouse tracking, including the release over the destination.
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            let result = SHDoDragDrop(hwnd, obj, null_mut(), DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
             (vt.release)(obj);
-
-            // The drag loop swallowed the button release; give it back to the window.
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            ScreenToClient(hwnd, &mut pt);
-            let lparam = ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize;
-            PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
-            true
+            result >= 0 // Both a drop and an ordinary cancellation complete the gesture.
         }
     }
 }
@@ -248,5 +317,27 @@ mod mac {
         let source = DragSource::new(window.windowNumber(), mtm);
         view.beginDraggingSessionWithItems_event_source(&items, &event, ProtocolObject::from_ref(&*source));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finishing_a_native_drag_releases_the_button_outside_the_window() {
+        let ctx = egui::Context::default();
+        let from = egui::pos2(50.0, 50.0);
+        let press = egui::Event::PointerButton {
+            pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |raw| ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        frame(egui::RawInput {
+            events: vec![press, egui::Event::PointerMoved(egui::pos2(1200.0, 50.0)), egui::Event::PointerGone],
+            ..Default::default()
+        });
+        assert!(ctx.input(|i| i.pointer.primary_down() && i.pointer.latest_pos().is_none()));
+        let mut raw = egui::RawInput::default();
+        super::finish_pointer(&ctx, &mut raw);
+        frame(raw);
+        assert!(ctx.input(|i| !i.pointer.primary_down() && i.pointer.latest_pos().is_none()));
     }
 }
