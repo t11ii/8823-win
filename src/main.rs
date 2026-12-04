@@ -58,6 +58,7 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     {
         options.glow_options.vsync = false;
+        options.event_loop_builder = Some(Box::new(dragout::win::install));
     }
     eframe::run_native("8823", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }
