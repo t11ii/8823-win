@@ -24,7 +24,7 @@ enum Dialog {
 const SORT_NAMES: [(fsx::SortKey, &str); 4] =
     [(fsx::SortKey::Name, "name"), (fsx::SortKey::Size, "size"), (fsx::SortKey::Modified, "modified"), (fsx::SortKey::Ext, "type")];
 
-/// The smallest the window gets: the sidebar, and beside it the toolbar and a list.
+/// The minimum window size is the same with either side panel open or closed.
 pub const MIN_SIZE: [f32; 2] = [560.0, 320.0];
 
 /// How many file operations back Ctrl+Z reaches.
@@ -101,8 +101,6 @@ pub struct App {
     /// The setting "Remember preview panel": start with the panel as it was left.
     keep_preview: bool,
     preview_running: bool,
-    /// The least width the window was last told to keep (see `keep_room`).
-    min_width: f32,
     recent: Vec<PathBuf>,
     /// Sidebar favourites as (label, folder), in display order.
     quick: Vec<(String, PathBuf)>,
@@ -276,7 +274,6 @@ impl App {
             preview: None,
             keep_preview: false,
             preview_running: false,
-            min_width: MIN_SIZE[0],
             recent: Vec::new(),
             quick: initial_favorites(),
             fav_dirty: false,
@@ -869,6 +866,31 @@ impl App {
         });
     }
 
+    /// Lay out the window controls before the side panels or the scrollable tab strip.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let tabs_on_top = !self.dual && !self.tabs_vertical;
+        let frame = egui::Frame::new().fill(theme::pal(ui).bg).inner_margin(egui::Margin::symmetric(10, 5));
+        egui::Panel::top("toolbar").exact_size(38.0).frame(frame).show_separator_line(false).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let tip = format!("{} sidebar ({})", if self.show_sidebar { "Hide" } else { "Show" }, crate::plat::keys("Ctrl+B"));
+                if icon_button(ui, Icon::Sidebar, self.show_sidebar, &tip) {
+                    self.show_sidebar = !self.show_sidebar;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.shrink_clip_rect(ui.max_rect());
+                    self.view_icons(ui);
+                    if tabs_on_top {
+                        ui.add_space(6.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.shrink_clip_rect(ui.max_rect());
+                            self.horizontal_tabs(ui, 0, ui.available_width());
+                        });
+                    }
+                });
+            });
+        });
+    }
+
     /// View switches, right-aligned: list/gallery, single/dual pane, tab strip position,
     /// and at the very end the preview panel, which opens beside it.
     fn view_icons(&mut self, ui: &mut egui::Ui) {
@@ -1010,17 +1032,6 @@ impl App {
         if open != self.preview.is_some() {
             self.preview = open.then(Preview::new);
             self.follow_preview();
-        }
-    }
-
-    /// With the sidebar and the preview panel both open, the window may not get so narrow
-    /// that nothing is left for the lists between them. A window that is narrower grows.
-    fn keep_room(&mut self, ctx: &egui::Context) {
-        let both = self.show_sidebar && self.preview.is_some();
-        let width = MIN_SIZE[0] + if both { preview::MIN_WIDTH } else { 0.0 };
-        if width != self.min_width {
-            self.min_width = width;
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(width, MIN_SIZE[1])));
         }
     }
 
@@ -2040,56 +2051,42 @@ impl eframe::App for App {
             });
         });
 
+        self.toolbar(ui);
+
+        // Size the left columns independently of the preview. Opening it then takes
+        // space from the right of the lists, even at the minimum window width.
+        let width = ui.available_width();
+        let list_room = (width * 0.5).min(360.0);
+        let preview_room = (width * 0.3).min(preview::MIN_WIDTH);
         if self.show_sidebar {
             egui::Panel::left("sidebar")
                 .default_size(200.0)
+                .max_size(width - list_room - preview_room)
                 .frame(side_frame)
                 .show_separator_line(false)
                 .show(ui, |ui| self.sidebar(ui, &mut actions));
         }
 
-        if let Some(preview) = &mut self.preview {
-            // The file list keeps room beside it, however far the panel is dragged out.
-            let widest = (ui.available_width() - (MIN_SIZE[0] - 200.0)).max(preview::MIN_WIDTH);
-            egui::Panel::right("preview")
-                .default_size(300.0)
-                .size_range(preview::MIN_WIDTH..=widest)
-                .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 8 }))
-                .show_separator_line(false)
-                .show(ui, |ui| preview.show(ui));
-        }
-
         if tabs_vertical && !dual {
-            egui::Panel::left("vtabs").default_size(180.0).frame(side_frame).show_separator_line(false).show(ui, |ui| {
+            let max_tabs = (ui.available_width() - preview_room).max(0.0) / 3.0;
+            egui::Panel::left("vtabs").default_size(180.0).max_size(max_tabs).frame(side_frame).show_separator_line(false).show(ui, |ui| {
                 section(ui, "TABS");
                 self.vertical_tabs(ui, 0);
             });
         }
 
-        let central = egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 4 });
+        if let Some(preview) = &mut self.preview {
+            let widest = (ui.available_width() - list_room).max(preview_room);
+            egui::Panel::right("preview")
+                .default_size(300.0)
+                .size_range(preview_room..=widest)
+                .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 8 }))
+                .show_separator_line(false)
+                .show(ui, |ui| preview.show(ui));
+        }
+
+        let central = egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 4));
         egui::CentralPanel::default().frame(central).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let tip = format!("{} sidebar ({})", if self.show_sidebar { "Hide" } else { "Show" }, crate::plat::keys("Ctrl+B"));
-                // Beside the tab strip the row is a little taller than the button; lower it
-                // to the level of the icons on the right.
-                let lower = if !dual && !tabs_vertical { 2.0 } else { 0.0 };
-                let toggle = ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add_space(lower);
-                    icon_button(ui, Icon::Sidebar, self.show_sidebar, &tip)
-                });
-                if toggle.inner {
-                    self.show_sidebar = !self.show_sidebar;
-                }
-                ui.add_space(4.0);
-                let icons_w = 250.0;
-                if !dual && !tabs_vertical {
-                    let w = (ui.available_width() - icons_w).max(80.0);
-                    self.horizontal_tabs(ui, 0, w);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.view_icons(ui));
-            });
-            ui.add_space(4.0);
             if dual && stacked {
                 let avail = ui.available_rect_before_wrap();
                 let gap = 6.0;
@@ -2133,7 +2130,6 @@ impl eframe::App for App {
             self.drag_out_tick(&ctx);
         }
         self.keep_session(&ctx);
-        self.keep_room(&ctx);
         self.pacer.frame_end();
     }
 }
@@ -2399,6 +2395,72 @@ mod tests {
         };
         assert_eq!(press(Key::T), (true, 1, "leftFolder".into(), "rightFolder".into(), String::new()));
         assert_eq!(press(Key::W), (true, 1, "leftFolder".into(), "rightFolder".into(), "filter on the original tab".into()));
+    }
+
+    #[test]
+    fn panel_buttons_reopen_at_the_same_window_edges_and_preview_takes_list_space() {
+        for width in [320.0, MIN_SIZE[0], 1100.0] {
+            for (dual, stacked, vertical_tabs) in [(false, false, false), (false, false, true), (true, false, true), (true, true, false)] {
+                let ctx = egui::Context::default();
+                let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+                let mut frame = eframe::Frame::_new_kittest();
+                (app.dual, app.split_stacked, app.tabs_vertical) = (dual, stacked, vertical_tabs);
+                // A full tab strip must leave both edge buttons clickable, even when zoomed in.
+                for id in 2..8 {
+                    let path = PathBuf::from(format!("A long folder name for tab {id}"));
+                    app.panes[0].tabs.push(Tab { id, pane: Pane::new(path) });
+                }
+                app.next_tab_id = 8;
+                let mut button_rects = [None; 2];
+                let mut draw = |app: &mut App, click: Option<egui::Pos2>| {
+                    let events = click.map(|p| vec![egui::Event::PointerMoved(p), button(p, true), button(p, false)]).unwrap_or_default();
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut preview = None;
+                    let output = ctx.run_ui(input, |ui| {
+                        app.ui(ui, &mut frame);
+                        preview = egui::containers::panel::PanelState::load(ui.ctx(), ui.make_persistent_id("preview")).map(|s| s.outer_rect);
+                    });
+                    if let Some(at) = click {
+                        let id = ctx.interaction_snapshot(|i| i.clicked).expect("clicked a toolbar button");
+                        let rect = ctx.read_response(id).unwrap().interact_rect;
+                        let first = button_rects[usize::from(at.x > width * 0.5)].get_or_insert(rect);
+                        assert_eq!(*first, rect, "the whole click target stays in place");
+                    }
+                    for command in &output.viewport_output[&egui::ViewportId::ROOT].commands {
+                        assert!(!matches!(command, egui::ViewportCommand::MinInnerSize(s) | egui::ViewportCommand::InnerSize(s) if s.x > width),
+                            "opening a panel must fit the current window: {command:?}");
+                    }
+                    output.drop_without_applying_deltas();
+                    preview
+                };
+                let lists = |app: &App| if dual { app.pane_rects[0].union(app.pane_rects[1]) } else { app.pane_rects[0] };
+                let left = egui::pos2(24.0, 20.0);
+                let right = egui::pos2(width - 24.0, 20.0);
+
+                draw(&mut app, None);
+                for sidebar in [false, true] {
+                    draw(&mut app, Some(left));
+                    assert_eq!(app.show_sidebar, sidebar, "left toggle at {left:?}, width {width}");
+                    draw(&mut app, None);
+                    let before = lists(&app);
+                    draw(&mut app, Some(right));
+                    assert!(app.preview.is_some(), "right toggle at {right:?}, width {width}");
+                    let preview = draw(&mut app, None).expect("visible preview");
+                    let open = lists(&app);
+                    assert_eq!(open.left_top(), before.left_top());
+                    assert!(open.right() <= preview.left() && open.width() > 0.0, "lists {open:?}, preview {preview:?}");
+                    assert!((before.width() - open.width() - preview.width()).abs() < 1.0, "lists {before:?} -> {open:?}, preview {preview:?}");
+                    draw(&mut app, Some(right));
+                    assert!(app.preview.is_none(), "second click at the same position closes it");
+                    draw(&mut app, None);
+                    assert_eq!(lists(&app), before);
+                }
+            }
+        }
     }
 
     #[test]
