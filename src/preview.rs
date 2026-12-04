@@ -14,7 +14,7 @@ const MEDIA_BYTES: u64 = 80 * 1024 * 1024;
 /// How long the item shown before stays on screen while the next one loads. Most files
 /// load faster than this, so walking down a list does not flicker.
 const KEEP: Duration = Duration::from_millis(200);
-/// The narrowest the panel gets.
+/// The minimum panel width when the window has room for it.
 pub const MIN_WIDTH: f32 = 180.0;
 
 pub enum Content<T> {
