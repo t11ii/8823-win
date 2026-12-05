@@ -97,6 +97,7 @@ pub enum Action {
     NewFolder(usize),
     OpenInOther(usize),
     CopyPath(usize),
+    CopyFolderPath(usize),
     Reveal(PathBuf),
     Terminal(PathBuf),
     CloseSearch(usize),
@@ -550,13 +551,8 @@ impl Pane {
                     self.path_edit = None;
                 }
             } else {
-                // Address bar: breadcrumbs on a raised surface; click the empty part to type a path.
-                let (bar, bar_resp) = ui.allocate_exact_size(vec2(path_w, bar_h), Sense::click());
+                let (bar, mut current_folder) = ui.allocate_exact_size(vec2(path_w, bar_h), Sense::click());
                 ui.painter().rect_filled(bar, 6.0, pal.surface);
-                if bar_resp.clicked() {
-                    self.path_edit = Some(self.path.display().to_string());
-                }
-                bar_resp.on_hover_cursor(egui::CursorIcon::Text);
                 let inner = bar.shrink2(vec2(8.0, 0.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 child.set_clip_rect(inner);
@@ -584,16 +580,26 @@ impl Pane {
                                 let last = k + 1 == n;
                                 let text = egui::RichText::new(label).color(if last { pal.strong } else { pal.weak });
                                 let r = ui.add(egui::Button::new(text).frame(false));
-                                if r.clicked() {
-                                    out.push(Action::Navigate(id, p.to_path_buf()));
-                                }
                                 // Dragged files can be dropped on a folder of the path.
                                 if self.drag_pos.is_some_and(|pos| r.rect.contains(pos) && inner.contains(pos)) {
                                     self.drop_at = Some((p.to_path_buf(), r.rect.expand2(vec2(3.0, 1.0)).intersect(bar), false));
                                 }
+                                if last {
+                                    current_folder |= r;
+                                } else if r.clicked() {
+                                    out.push(Action::Navigate(id, p.to_path_buf()));
+                                }
                             }
                         });
                     });
+                if current_folder.double_clicked() {
+                    self.path_edit = Some(self.path.display().to_string());
+                } else if current_folder.clicked() {
+                    out.push(Action::CopyFolderPath(id));
+                }
+                current_folder
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to copy folder path, double-click to edit");
             }
 
             let fid = ui.make_persistent_id("filter");
