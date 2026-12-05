@@ -62,8 +62,64 @@ pub const LIGHT: Pal = Pal {
     folder_back: rgb(0xD39A22),
 };
 
+impl Pal {
+    const fn with_highlight(self, accent: u32, selected: u32, inactive: u32) -> Self {
+        Self { accent: rgb(accent), sel: rgb(selected), sel_inactive: rgb(inactive), ..self }
+    }
+}
+
+pub struct Highlight {
+    pub name: &'static str,
+    pub swatch: Color32,
+    light: Pal,
+    dark: Pal,
+}
+
+pub static HIGHLIGHTS: [Highlight; 6] = [
+    Highlight { name: "Soda", swatch: rgb(0xACCCF9), light: LIGHT, dark: DARK },
+    Highlight {
+        name: "Pistachio", swatch: rgb(0xC3DFA7),
+        light: LIGHT.with_highlight(0x4B7137, 0xE2EED7, 0xEDF2E9),
+        dark: DARK.with_highlight(0xBEDC9E, 0x33462F, 0x2B322A),
+    },
+    Highlight {
+        name: "Lavender", swatch: rgb(0xCEBBE7),
+        light: LIGHT.with_highlight(0x76549C, 0xEEE3F7, 0xF0EDF3),
+        dark: DARK.with_highlight(0xC4A7E4, 0x473853, 0x322C39),
+    },
+    Highlight {
+        name: "Framboise", swatch: rgb(0xE8B0C4),
+        light: LIGHT.with_highlight(0x924564, 0xF7E0E8, 0xF2EBEF),
+        dark: DARK.with_highlight(0xE9A7C2, 0x503445, 0x352C34),
+    },
+    Highlight {
+        name: "Apricot", swatch: rgb(0xF3C2A0),
+        light: LIGHT.with_highlight(0x905329, 0xFAE6D8, 0xF3EEEA),
+        dark: DARK.with_highlight(0xE9B48E, 0x4C3A2C, 0x332F2B),
+    },
+    Highlight {
+        name: "Lemon", swatch: rgb(0xEEDCA1),
+        light: LIGHT.with_highlight(0x78601D, 0xF7EFCF, 0xF1EFE6),
+        dark: DARK.with_highlight(0xE3CB81, 0x49412A, 0x32312B),
+    },
+];
+
+impl Highlight {
+    pub fn apply(&'static self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, self));
+        ctx.set_visuals_of(Theme::Dark, visuals(&self.dark, true));
+        ctx.set_visuals_of(Theme::Light, visuals(&self.light, false));
+        ctx.request_repaint();
+    }
+}
+
+pub fn highlight(ctx: &egui::Context) -> &'static Highlight {
+    ctx.data(|d| d.get_temp(egui::Id::NULL)).unwrap_or(&HIGHLIGHTS[0])
+}
+
 pub fn pal(ui: &egui::Ui) -> &'static Pal {
-    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
+    let highlight = highlight(ui.ctx());
+    if ui.visuals().dark_mode { &highlight.dark } else { &highlight.light }
 }
 
 fn visuals(p: &Pal, dark: bool) -> egui::Visuals {
@@ -81,6 +137,8 @@ fn visuals(p: &Pal, dark: bool) -> egui::Visuals {
     v.weak_text_color = Some(p.weak);
     v.selection.bg_fill = p.sel;
     v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.text_cursor.stroke.color = p.accent;
+    v.ime_composition.active_underline_stroke.color = p.accent;
     v.striped = false;
 
     let r = CornerRadius::same(6);
@@ -126,8 +184,7 @@ pub fn install(ctx: &egui::Context) {
         Ok("dark") => ctx.set_theme(egui::ThemePreference::Dark),
         _ => ctx.set_theme(egui::ThemePreference::System),
     }
-    ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
-    ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, false));
+    HIGHLIGHTS[0].apply(ctx);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = vec2(8.0, 4.0);
         s.spacing.button_padding = vec2(8.0, 4.0);
