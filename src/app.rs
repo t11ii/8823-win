@@ -1476,6 +1476,16 @@ impl App {
                     self.status = format!("Copied {} path(s)", s.len());
                 }
             }
+            Action::CopyFolderPath(p) => {
+                self.active = p;
+                match std::path::absolute(&self.panes[p].pane().path) {
+                    Ok(path) => {
+                        self.ctx.copy_text(path.display().to_string());
+                        self.status = "Copied folder path".into();
+                    }
+                    Err(e) => self.status = format!("Could not copy folder path: {e}"),
+                }
+            }
             Action::Reveal(path) => crate::plat::reveal(&path),
             Action::Terminal(path) => crate::plat::terminal(&path),
             Action::CloseSearch(p) => {
@@ -2751,6 +2761,55 @@ mod tests {
     /// ⌘/Ctrl+V as it reaches the app (see `clip::shortcuts_to_events`).
     fn paste() -> egui::Event {
         egui::Event::Paste(String::new())
+    }
+
+    #[test]
+    fn address_bar_click_copies_the_displayed_folder() {
+        fn click(t: &mut TwoPanes, at: egui::Pos2) -> Vec<String> {
+            let events = vec![egui::Event::PointerMoved(at), button(at, true), button(at, false)];
+            t.draw_and(events, egui::Modifiers::NONE, |ctx| {
+                ctx.output(|out| out.commands.iter().filter_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                }).collect())
+            }).1
+        }
+
+        // A relative path entered in the bar still copies as a full path.
+        let mut t = TwoPanes::new("address-bar", &["other.txt"]);
+        t.app.show_sidebar = false;
+        t.app.split_stacked = true;
+        t.app.navigate(1, PathBuf::from("src"), true);
+        t.settle();
+        let blank = t.app.panes[1].pane().filter_rect.left_center() - egui::vec2(32.0, 0.0);
+        assert_eq!(click(&mut t, blank), [std::env::current_dir().unwrap().join("src").display().to_string()]);
+        assert!(t.app.panes[1].pane().path_edit.is_none());
+        assert!(click(&mut t, blank).is_empty());
+        assert_eq!(t.app.panes[1].pane().path_edit.as_deref(), Some("src"));
+        t.draw(vec![], egui::Modifiers::NONE);
+        t.send(key(Key::Escape, egui::Modifiers::NONE));
+        assert!(t.app.panes[1].pane().path_edit.is_none());
+
+        let folder = t.right.join("研究 資料");
+        std::fs::create_dir(&folder).unwrap();
+        t.app.navigate(1, folder.clone(), true);
+        t.settle();
+        t.app.active = 0;
+        let frame = t.draw(vec![], egui::Modifiers::NONE);
+        let row = t.app.panes[1].pane().filter_rect.y_range();
+        let crumb = |label: &str| {
+            frame.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center()).filter(|at| row.contains(at.y))
+                }
+                _ => None,
+            }).expect("visible breadcrumb in the second pane")
+        };
+        assert_eq!(click(&mut t, crumb("研究 資料")), [folder.display().to_string()]);
+        assert_eq!(t.app.active, 1);
+        assert!(t.app.panes[1].pane().path_edit.is_none());
+        assert!(click(&mut t, crumb("right")).is_empty());
+        assert_eq!(t.app.panes[1].pane().path, t.right);
     }
 
     #[test]
