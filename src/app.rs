@@ -335,6 +335,7 @@ impl App {
         for (name, on) in switches {
             let _ = writeln!(text, "{name} {}", on as u8);
         }
+        let _ = writeln!(text, "highlight {}", theme::highlight(&self.ctx).name);
         for (p, group) in self.panes.iter().enumerate() {
             let _ = writeln!(text, "pane {p} {}", group.selected);
             for tab in &group.tabs {
@@ -356,10 +357,16 @@ impl App {
         let mut selected = [0usize; 2];
         let mut pane = None;
         let mut preview = false;
+        let mut highlight = &theme::HIGHLIGHTS[0];
         for line in text.lines() {
             let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
             let on = rest == "1";
             match key {
+                "highlight" => {
+                    highlight = theme::HIGHLIGHTS.iter()
+                        .find(|color| color.name.eq_ignore_ascii_case(rest.trim()))
+                        .unwrap_or(&theme::HIGHLIGHTS[0]);
+                }
                 "dual" => self.dual = on,
                 "stacked" => self.split_stacked = on,
                 "tabs-left" => self.tabs_vertical = on,
@@ -402,6 +409,9 @@ impl App {
             self.active = 0;
         }
         self.preview = (preview && self.keep_preview).then(Preview::new);
+        if highlight.name != theme::highlight(&self.ctx).name {
+            highlight.apply(&self.ctx);
+        }
     }
 
     /// Write the window state down once it has changed. Not in the middle of a drag, which
@@ -442,6 +452,16 @@ impl App {
             ui.checkbox(&mut self.keep_preview, "Remember preview panel")
                 .on_hover_text("Start with the preview panel open if it was open when 8823 was closed. Off, it always starts closed.");
             ui.menu_button(format!("Display scale\t{:.0}%", zoom * 100.0), egui::gui_zoom::zoom_menu_buttons);
+            ui.menu_button("Highlight color", |ui| {
+                let current = theme::highlight(ui.ctx());
+                for color in &theme::HIGHLIGHTS {
+                    let swatch = egui::RichText::new("●").color(color.swatch);
+                    if ui.radio(current.name == color.name, (swatch, color.name)).clicked() {
+                        color.apply(ui.ctx());
+                        ui.close();
+                    }
+                }
+            });
             ui.separator();
             if ui.button("Keyboard shortcuts\tF1").clicked() {
                 self.dialog = Some(Dialog::Help);
@@ -3254,6 +3274,79 @@ mod tests {
         send_to(&mut t, "メモ.txt", egui::Modifiers::NONE);
         assert_eq!(t.app.panes[0].pane().path, dest);
         assert_eq!(TwoPanes::names(&t.left), ["メモ.txt"]);
+    }
+
+    #[test]
+    fn macaron_highlights_restore_for_light_and_dark_panes() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let colors = |mode: egui::Theme| {
+            ctx.set_theme(mode);
+            let mut result = None;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = theme::pal(ui);
+                assert_eq!(ui.visuals().selection.bg_fill, p.sel);
+                assert_eq!(ui.visuals().selection.stroke.color, p.accent);
+                assert_eq!(ui.visuals().hyperlink_color, p.accent);
+                result = Some((p.accent, p.sel, p.sel_inactive));
+            }).drop_without_applying_deltas();
+            result.unwrap()
+        };
+        let mut accents = [std::collections::HashSet::new(), std::collections::HashSet::new()];
+        let mut selections = accents.clone();
+        for name in ["Soda", "Pistachio", "Lavender", "Framboise", "Apricot", "Lemon"] {
+            let setting = format!("highlight {name}");
+            app.restore_session(&setting);
+            assert!(app.session_text().lines().any(|line| line == setting));
+            for (index, mode) in [egui::Theme::Light, egui::Theme::Dark].into_iter().enumerate() {
+                let (accent, selection, inactive) = colors(mode);
+                assert!(accents[index].insert(accent), "repeated accent for {name} in {mode:?}");
+                assert!(selections[index].insert(selection), "repeated selection for {name} in {mode:?}");
+                assert_ne!(selection, inactive);
+            }
+        }
+        for old_or_invalid in ["dual 1", "highlight unknown"] {
+            app.restore_session(old_or_invalid);
+            assert_eq!(colors(egui::Theme::Light), (theme::LIGHT.accent, theme::LIGHT.sel, theme::LIGHT.sel_inactive));
+            assert_eq!(colors(egui::Theme::Dark), (theme::DARK.accent, theme::DARK.sel, theme::DARK.sel_inactive));
+        }
+    }
+
+    #[test]
+    fn highlight_color_can_be_picked_from_options() {
+        let mut t = TwoPanes::new("highlight", &["sample.txt"]);
+        t.click("sample.txt");
+        let dots = t.draw(vec![], egui::Modifiers::NONE).iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) if circle.radius == 1.3 => Some(circle.center),
+            _ => None,
+        }).expect("Options button");
+        t.draw(vec![egui::Event::PointerMoved(dots), button(dots, true), button(dots, false)], egui::Modifiers::NONE);
+        t.click("Highlight color");
+        let menu = t.draw(vec![], egui::Modifiers::NONE);
+        for color in &theme::HIGHLIGHTS {
+            assert!(text_in(&menu, color.name).is_some(), "missing {} in the menu", color.name);
+        }
+        t.click("Pistachio");
+        let item = t.item("sample.txt");
+        let tab = t.tab(t.tab_ids(0)[0]);
+        let pane = t.app.pane_rects[0];
+        let shapes = t.draw(vec![], egui::Modifiers::NONE);
+        let mut rectangles = shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) => Some(rect),
+            _ => None,
+        });
+        let selection = t.ctx.global_style().visuals.selection;
+        let accent = selection.stroke.color;
+        assert!(rectangles.clone().any(|r| r.fill == selection.bg_fill && r.rect.contains(item)), "selected file");
+        assert!(rectangles.clone().any(|r| r.fill == accent && tab.contains_rect(r.rect)), "tab marker");
+        assert!(rectangles.any(|r| r.stroke.color == accent.gamma_multiply(0.7) && r.rect.contains(pane.center())), "active pane");
+
+        let saved = t.app.session_text();
+        assert!(saved.lines().any(|line| line == "highlight Pistachio"));
+        let ctx = egui::Context::default();
+        let mut reopened = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        reopened.restore_session(&saved);
+        assert_eq!(theme::highlight(&ctx).name, "Pistachio");
     }
 
     #[test]
