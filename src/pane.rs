@@ -4,9 +4,10 @@ use crate::fsx::{self, Entry, SortKey};
 use crate::theme::{self, Glyph};
 use crate::thumbs::Thumbs;
 use crate::text::fold;
-use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use crate::plat::{BACK_KEY, DELETE_KEY, FWD_KEY, keys as k};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -14,6 +15,84 @@ use std::sync::atomic::AtomicBool;
 pub const ROW_H: f32 = 22.0;
 const TILE_W: f32 = 112.0;
 const TILE_H: f32 = 132.0;
+const TILE_INSET: f32 = 4.0;
+
+struct Marquee {
+    /// Relative to the first row, so the start stays with the files during scrolling.
+    origin: Pos2,
+    modifiers: egui::Modifiers,
+    before: HashSet<usize>,
+    cursor: usize,
+    anchor: usize,
+    hits: Option<(Range<usize>, Range<usize>)>,
+}
+
+/// Cells whose painted interior overlaps this interval, including cells outside the viewport.
+fn hit_cells(min: f32, max: f32, pitch: f32, inset: f32, count: usize) -> Range<usize> {
+    let start = ((min + inset) / pitch).floor() as usize;
+    let end = ((max - inset) / pitch).ceil() as usize;
+    start.min(count)..end.min(count)
+}
+
+/// The start of a new primary mouse press on this widget. Touch can still scroll the view.
+fn mouse_press(response: &egui::Response) -> Option<Pos2> {
+    if !response.is_pointer_button_down_on() { return None; }
+    response.ctx.input(|i| {
+        if i.pointer.primary_pressed() && !i.any_touches() { i.pointer.press_origin() } else { None }
+    })
+}
+
+impl Marquee {
+    fn restore(self, pane: &mut Pane) {
+        if self.hits.is_some() {
+            pane.selected = self.before;
+            pane.cursor = self.cursor;
+            pane.anchor = self.anchor;
+        }
+    }
+
+    /// Update once per change in the touched rows or columns. `view` maps that geometry
+    /// to the actual entries, including when the list is sorted or filtered.
+    fn select_to(&mut self, end: Pos2, pane: &mut Pane) -> bool {
+        let rect = Rect::from_two_pos(self.origin, end);
+        let pr = pane.per_row;
+        let inset = if pane.gallery { TILE_INSET } else { 1.0 };
+        let rows = hit_cells(rect.top(), rect.bottom(), pane.item_h(), inset, pane.view.len().div_ceil(pr));
+        let cols = if pane.gallery { hit_cells(rect.left(), rect.right(), TILE_W, TILE_INSET, pr) } else { 0..1 };
+        if self.hits.as_ref().is_some_and(|(r, c)| *r == rows && *c == cols) {
+            return false;
+        }
+        if self.hits.is_none() {
+            self.before.clone_from(&pane.selected);
+        }
+        if self.modifiers.command || self.modifiers.shift {
+            pane.selected.clone_from(&self.before);
+        } else {
+            pane.selected.clear();
+        }
+        let mut first = None;
+        let mut last = None;
+        for row in rows.clone() {
+            for vi in row * pr + cols.start..(row * pr + cols.end).min(pane.view.len()) {
+                let entry = pane.view[vi];
+                if self.modifiers.command && self.before.contains(&entry) {
+                    pane.selected.remove(&entry);
+                } else {
+                    pane.selected.insert(entry);
+                    first.get_or_insert(vi);
+                    last = Some(vi);
+                }
+            }
+        }
+        (pane.anchor, pane.cursor) = match (first, last) {
+            (Some(a), Some(b)) if end.y < self.origin.y || (end.y == self.origin.y && end.x < self.origin.x) => (b, a),
+            (Some(a), Some(b)) => (a, b),
+            _ => (self.anchor, self.cursor),
+        };
+        self.hits = Some((rows, cols));
+        true
+    }
+}
 
 pub struct SearchState {
     pub query: String,
@@ -36,6 +115,7 @@ pub struct Pane {
     pub cursor: usize,
     pub anchor: usize,
     pub selected: HashSet<usize>,
+    marquee: Option<Marquee>,
     pub back: Vec<PathBuf>,
     pub fwd: Vec<PathBuf>,
     pub filter: String,
@@ -140,6 +220,7 @@ impl Pane {
             cursor: 0,
             anchor: 0,
             selected: HashSet::new(),
+            marquee: None,
             back: Vec::new(),
             fwd: Vec::new(),
             filter: String::new(),
@@ -175,9 +256,7 @@ impl Pane {
         if self.selected.is_empty() {
             self.cursor_entry().map(|e| vec![e.path.clone()]).unwrap_or_default()
         } else {
-            let mut v: Vec<usize> = self.view.iter().copied().filter(|i| self.selected.contains(i)).collect();
-            v.sort_by_key(|i| self.view.iter().position(|x| x == i));
-            v.into_iter().map(|i| self.entries[i].path.clone()).collect()
+            self.view.iter().filter(|i| self.selected.contains(i)).map(|&i| self.entries[i].path.clone()).collect()
         }
     }
 
@@ -214,6 +293,7 @@ impl Pane {
     }
 
     pub fn rebuild_view(&mut self, show_hidden: bool) {
+        self.marquee = None;
         let f = fold(&self.filter);
         let terms: Vec<&str> = f.split_whitespace().collect();
         self.view = self
@@ -398,6 +478,7 @@ impl Pane {
                 Key::Delete => out.push(Action::Delete(id, m.shift)),
                 Key::L if m.command => self.path_edit = Some(self.path.display().to_string()),
                 Key::F if m.command && !m.shift => self.focus_filter = true,
+                Key::Escape if self.marquee.is_some() => self.cancel_marquee(),
                 Key::Escape => {
                     if self.search.is_some() {
                         out.push(Action::CloseSearch(id));
@@ -444,9 +525,12 @@ impl Pane {
             });
         }
 
+        let bg_rect = ui.available_rect_before_wrap();
         let mut scroll = egui::ScrollArea::vertical().id_salt(("list", id)).auto_shrink([false, false]);
         let ih = self.item_h();
-        if self.scroll_to_cursor {
+        if let Some(y) = self.marquee_scroll(ui, bg_rect) {
+            scroll = scroll.vertical_scroll_offset(y);
+        } else if self.scroll_to_cursor {
             let top = (self.cursor / self.per_row.max(1)) as f32 * ih;
             let mut y = self.scroll_y;
             if top < y {
@@ -458,11 +542,9 @@ impl Pane {
             self.scroll_to_cursor = false;
         }
 
-        // Background of the list (empty space below the rows): activate pane, offer paste/new-folder.
-        // It must be registered BEFORE the rows: egui gives clicks to the widget registered last,
-        // so a background added afterwards would swallow every click on a row.
-        let bg_rect = ui.available_rect_before_wrap();
-        let bg = ui.interact(bg_rect, ui.scope_id().with(("bg", id)), Sense::click());
+        // Register the background first so rows and the scrollbar get first pick of a press.
+        let bg = ui.interact(bg_rect, ui.scope_id().with(("bg", id)), Sense::click_and_drag());
+        let mut blank_press = mouse_press(&bg);
         if bg.clicked() {
             out.push(Action::Activate(id));
             self.selected.clear();
@@ -491,28 +573,93 @@ impl Pane {
 
         ui.spacing_mut().item_spacing.y = 0.0;
         let n = self.view.len();
-        let output = if self.gallery {
-            let pr = self.per_row.max(1);
-            let rows = n.div_ceil(pr);
-            scroll.show_rows(ui, TILE_H, rows, |ui, range| {
+        let pr = self.per_row;
+        let output = scroll.show_rows(ui, ih, n.div_ceil(pr), |ui, range| {
+            let origin = ui.max_rect().min - vec2(0.0, range.start as f32 * ih);
+            if self.gallery {
                 for row in range {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         for vi in row * pr..((row + 1) * pr).min(n) {
-                            self.tile_ui(ui, id, vi, active, thumbs, out);
+                            blank_press = self.tile_ui(ui, id, vi, active, thumbs, out).or(blank_press);
                         }
                     });
                 }
-            })
-        } else {
-            scroll.show_rows(ui, ROW_H, n, |ui, range| {
+            } else {
                 for vi in range {
-                    self.row_ui(ui, id, vi, active, out);
+                    blank_press = self.row_ui(ui, id, vi, active, out).or(blank_press);
                 }
-            })
-        };
+            }
+            origin
+        });
         self.scroll_y = output.state.clamped_offset().y;
         self.view_h = output.inner_rect.height();
+        let viewport = output.inner_rect.intersect(ui.clip_rect());
+        if let Some(pos) = blank_press.filter(|p| viewport.contains(*p)) {
+            // A scrolled or refreshed row can disappear mid-gesture. Keep the drag on
+            // the pane background so it can never turn into a file transfer.
+            ui.ctx().set_dragged_id(bg.id);
+            self.marquee = Some(Marquee {
+                origin: pos - output.inner.to_vec2(),
+                modifiers: ui.input(|i| i.modifiers),
+                before: HashSet::new(),
+                cursor: self.cursor,
+                anchor: self.anchor,
+                hits: None,
+            });
+            out.push(Action::Activate(id));
+        }
+        self.update_marquee(ui, viewport, output.inner);
+    }
+
+    pub fn cancel_marquee(&mut self) {
+        if let Some(m) = self.marquee.take() { m.restore(self); }
+    }
+
+    fn marquee_scroll(&self, ui: &egui::Ui, viewport: Rect) -> Option<f32> {
+        self.marquee.as_ref()?.hits.as_ref()?;
+        let (y, dt) = ui.input(|i| {
+            if !i.pointer.primary_down() { return None; }
+            Some((i.pointer.latest_pos()?.y, i.stable_dt))
+        })?;
+        let edge = 24.0_f32.min(viewport.height() / 3.0);
+        if edge <= 0.0 { return None; }
+        let down = ((y - viewport.bottom() + edge) / edge).clamp(0.0, 1.0);
+        let up = ((viewport.top() + edge - y) / edge).clamp(0.0, 1.0);
+        let max = (self.view.len().div_ceil(self.per_row) as f32 * self.item_h() - viewport.height()).max(0.0);
+        let next = (self.scroll_y + (down - up) * 640.0 * dt.min(0.05)).clamp(0.0, max);
+        if next == self.scroll_y { return None; }
+        ui.ctx().request_repaint();
+        Some(next)
+    }
+
+    fn update_marquee(&mut self, ui: &egui::Ui, viewport: Rect, content: Pos2) {
+        let Some(mut m) = self.marquee.take() else { return };
+        let (down, released, cancel, pos) = ui.input(|i| (
+            i.pointer.primary_down(), i.pointer.primary_released(),
+            !i.focused || i.key_pressed(Key::Escape), i.pointer.interact_pos(),
+        ));
+        if cancel || !viewport.is_positive() || (!down && !released) {
+            m.restore(self);
+            return;
+        }
+        if let Some(pos) = pos {
+            let start = m.origin + content.to_vec2();
+            let end = viewport.clamp(pos);
+            if m.hits.is_some() || start.distance(end) > 6.0 {
+                if m.select_to(end - content.to_vec2(), self) {
+                    ui.ctx().request_repaint();
+                }
+                if down {
+                    let accent = theme::pal(ui).accent;
+                    let painter = ui.painter_at(viewport);
+                    let rect = Rect::from_two_pos(start, end);
+                    painter.rect_filled(rect, 0.0, accent.gamma_multiply(0.14));
+                    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+                }
+            }
+        }
+        if down { self.marquee = Some(m); }
     }
 
     fn header_ui(&mut self, ui: &mut egui::Ui, id: usize, show_hidden: bool, out: &mut Vec<Action>) {
@@ -760,9 +907,14 @@ impl Pane {
         }
     }
 
-    fn row_ui(&mut self, ui: &mut egui::Ui, id: usize, vi: usize, active: bool, out: &mut Vec<Action>) {
+    fn row_ui(&mut self, ui: &mut egui::Ui, id: usize, vi: usize, active: bool, out: &mut Vec<Action>) -> Option<Pos2> {
         let ei = self.view[vi];
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+        // A whole row still takes a click. A press between its labels can start a selection box.
+        let mut blank_press = mouse_press(&resp);
+        let mut file_label = |r: Rect| {
+            blank_press = blank_press.filter(|p| p.x < r.left() - 3.0 || p.x > r.right() + 3.0);
+        };
         let is_cursor = vi == self.cursor;
         let is_sel = self.selected.contains(&ei);
         let pal = theme::pal(ui);
@@ -806,33 +958,34 @@ impl Pane {
                 name.push_str("  ↪");
             }
             let g = theme::elided(ui, &name, font.clone(), text_c, cols.name.right() - 8.0 - name_x);
+            file_label(Rect::from_min_max(rect.min, pos2((name_x + g.size().x).min(cols.name.right()), rect.bottom())));
             theme::paint_left(&clip, g, pos2(name_x, rect.center().y), text_c);
         }
         if let (Some(r), Some(rel)) = (cols.folder, &e.rel) {
-            painter
+            file_label(painter
                 .with_clip_rect(r.shrink2(vec2(4.0, 0.0)))
-                .text(pos2(r.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, rel, small.clone(), weak);
+                .text(pos2(r.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, rel, small.clone(), weak).intersect(r));
         }
         let ext = if e.is_dir { "Folder".to_string() } else { e.ext.to_uppercase() };
-        painter
+        file_label(painter
             .with_clip_rect(cols.ext.shrink2(vec2(4.0, 0.0)))
-            .text(pos2(cols.ext.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, ext, small.clone(), weak);
+            .text(pos2(cols.ext.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, ext, small.clone(), weak).intersect(cols.ext));
         if !e.is_dir {
-            painter.text(
+            file_label(painter.text(
                 pos2(cols.size.right() - 6.0, rect.center().y),
                 Align2::RIGHT_CENTER,
                 fsx::human_size(e.size),
                 small.clone(),
                 weak,
-            );
+            ));
         }
-        painter.text(
+        file_label(painter.text(
             pos2(cols.date.left() + 6.0, rect.center().y),
             Align2::LEFT_CENTER,
             fsx::format_time(e.modified),
             small,
             weak,
-        );
+        ));
 
         if renaming {
             let r = self.rename.as_mut().unwrap();
@@ -859,10 +1012,11 @@ impl Pane {
                     out.push(Action::CommitRename(id, r.path, r.text));
                 }
             }
-            return;
+            return None;
         }
 
-        self.item_interact(ui, &resp, id, vi, ei, out);
+        if blank_press.is_none() { self.item_interact(ui, &resp, id, vi, ei, out); }
+        blank_press
     }
 
     /// Click, selection, open and context-menu handling shared by list rows and gallery tiles.
@@ -898,7 +1052,7 @@ impl Pane {
         }
         // Dragging an item takes the selection along (just this item if it is not selected).
         // Wait for real movement: egui also calls a long still press a drag.
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        if self.marquee.is_none() && resp.dragged_by(egui::PointerButton::Primary) {
             // A move and a window-leave can arrive in the same frame. interact_pos keeps
             // that move long enough to hand the file to the OS.
             let moved = ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
@@ -982,14 +1136,14 @@ impl Pane {
         });
     }
 
-    fn tile_ui(&mut self, ui: &mut egui::Ui, id: usize, vi: usize, active: bool, thumbs: &mut Thumbs, out: &mut Vec<Action>) {
+    fn tile_ui(&mut self, ui: &mut egui::Ui, id: usize, vi: usize, active: bool, thumbs: &mut Thumbs, out: &mut Vec<Action>) -> Option<Pos2> {
         let ei = self.view[vi];
         let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click_and_drag());
         let is_cursor = vi == self.cursor;
         let is_sel = self.selected.contains(&ei);
         let pal = theme::pal(ui);
         let painter = ui.painter_at(rect);
-        let inner = rect.shrink(4.0);
+        let inner = rect.shrink(TILE_INSET);
         if is_sel {
             painter.rect_filled(inner, 8.0, if active { pal.sel } else { pal.sel_inactive });
         } else if resp.hovered() {
@@ -1029,7 +1183,9 @@ impl Pane {
         });
         painter.with_clip_rect(name_rect).galley(pos2(name_rect.center().x, name_rect.top()), galley, text_c);
 
-        self.item_interact(ui, &resp, id, vi, ei, out);
+        let blank_press = mouse_press(&resp).filter(|p| !inner.contains(*p));
+        if blank_press.is_none() { self.item_interact(ui, &resp, id, vi, ei, out); }
+        blank_press
     }
 }
 

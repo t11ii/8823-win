@@ -522,6 +522,7 @@ impl App {
         let req = self.next_req;
         self.next_req += 1;
         let pane = self.panes[p].pane_mut();
+        pane.cancel_marquee();
         pane.req = req;
         pane.loading = true;
         let path = pane.path.clone();
@@ -561,6 +562,7 @@ impl App {
         self.active = p;
         group.scroll_to_selected = true;
         if to != group.selected {
+            group.pane_mut().cancel_marquee();
             group.selected = to;
             // The folder may have changed while the tab was in the background.
             if group.pane().search.is_none() {
@@ -953,6 +955,7 @@ impl App {
 
     fn set_gallery(&mut self, on: bool) {
         let p = self.panes[self.active].pane_mut();
+        p.cancel_marquee();
         p.gallery = on;
         p.scroll_to_cursor = true;
     }
@@ -1074,6 +1077,7 @@ impl App {
         self.next_req += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         let pane = self.panes[p].pane_mut();
+        pane.cancel_marquee();
         if let Some(s) = pane.search.take() {
             s.cancel.store(true, Ordering::Relaxed);
         }
@@ -2959,6 +2963,129 @@ mod tests {
         t.undo();
         assert_eq!(TwoPanes::names(&t.left), ["undo-app-test.txt"]);
         assert_eq!(t.app.status, format!("Undone: Moved 1 item(s) to the {}", crate::plat::TRASH));
+    }
+
+    #[test]
+    fn drag_select_list_from_whitespace_then_move_the_selected_files() {
+        let mut t = TwoPanes::new("marqueeList", &["a.txt", "b.txt", "c.txt", "d.txt"]);
+        t.click("a.txt");
+        let b = t.item("b.txt");
+        let c = t.item("c.txt");
+        let d = t.item("d.txt");
+        let start = d + egui::vec2(52.0, 0.0);
+        let none = egui::Modifiers::NONE;
+        t.drag(start, b, none);
+        let selected = |t: &TwoPanes| t.app.panes[0].pane().targets();
+        assert_eq!(selected(&t), [t.left.join("b.txt"), t.left.join("c.txt"), t.left.join("d.txt")]);
+        assert!(t.app.file_drag.is_none() && t.app.drag_out.is_none());
+        t.draw(vec![egui::Event::PointerMoved(c), button(c, false)], none);
+        assert_eq!(selected(&t), [t.left.join("c.txt"), t.left.join("d.txt")]);
+
+        let other = t.app.pane_rects[1].center();
+        t.drag(c, other, none);
+        t.release(other, none);
+        assert_eq!(TwoPanes::names(&t.right), ["c.txt", "d.txt"]);
+    }
+
+    #[test]
+    fn drag_select_gallery_from_a_gap_and_cancel_with_escape() {
+        let names: Vec<_> = (0..16).map(|i| format!("file{i:02}.txt")).collect();
+        let mut t = TwoPanes::new("marqueeGallery", &names.iter().map(String::as_str).collect::<Vec<_>>());
+        t.app.set_gallery(true);
+        t.settle();
+        let columns = t.app.panes[0].pane().per_row;
+        assert!(columns >= 2);
+        let first = t.item(&names[0]);
+        let second = t.item(&names[1]);
+        let below = t.item(&names[columns + 1]);
+        let gap = egui::pos2((first.x + second.x) / 2.0, first.y);
+        t.click(&names[0]);
+        let add = egui::Modifiers::SHIFT;
+        t.drag(gap, below, add);
+        let expected = [0, 1, columns + 1].map(|i| t.left.join(&names[i]));
+        assert_eq!(t.app.panes[0].pane().targets(), expected);
+        t.release(below, add);
+
+        t.drag(gap, below, egui::Modifiers::COMMAND);
+        assert_eq!(t.app.panes[0].pane().targets(), [t.left.join(&names[0])]);
+        t.send(key(Key::Escape, egui::Modifiers::NONE));
+        t.release(below, egui::Modifiers::NONE);
+        assert_eq!(t.app.panes[0].pane().targets(), expected);
+        assert!(t.app.file_drag.is_none() && t.app.drag_out.is_none());
+
+        // Search results can change under the pointer while the button is still down.
+        t.drag(gap, below, egui::Modifiers::NONE);
+        t.app.panes[0].pane_mut().rebuild_view(false);
+        let other = t.app.pane_rects[1].center();
+        t.draw(vec![egui::Event::PointerMoved(other)], egui::Modifiers::NONE);
+        assert!(t.app.file_drag.is_none());
+        t.release(other, egui::Modifiers::NONE);
+        assert!(TwoPanes::names(&t.right).is_empty());
+    }
+
+    #[test]
+    fn drag_select_scrolls_through_filtered_rows_in_the_originating_pane() {
+        let names: Vec<_> = (0..90).flat_map(|i| [format!("{i:02}k"), format!("{i:02}z")]).collect();
+        let mut t = TwoPanes::new("marqueeScroll", &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let pane = t.app.panes[0].pane_mut();
+        pane.filter = "k".into();
+        pane.rebuild_view(false);
+        let first = t.item("00k");
+        let visible = (t.app.panes[0].pane().view_h / crate::pane::ROW_H).ceil() as usize;
+        let bottom = egui::pos2(first.x, t.app.pane_rects[0].bottom() - 8.0);
+        let none = egui::Modifiers::NONE;
+        t.app.active = 1;
+        t.drag(first + egui::vec2(52.0, 0.0), bottom, none);
+        for _ in 0..120 {
+            t.draw(vec![], none);
+            if t.app.panes[0].pane().selected.len() > visible + 4 { break; }
+        }
+        let other = egui::pos2(t.app.pane_rects[1].center().x, bottom.y);
+        t.draw(vec![egui::Event::PointerMoved(other)], none);
+        t.release(other, none);
+        let left = t.app.panes[0].pane();
+        assert!(left.scroll_y > 0.0 && left.selected.len() > visible + 4);
+        let expected: Vec<_> = (0..left.selected.len()).map(|i| t.left.join(format!("{i:02}k"))).collect();
+        assert_eq!(left.targets(), expected);
+        assert_eq!(t.app.active, 0);
+        assert!(t.app.panes[1].pane().selected.is_empty() && TwoPanes::names(&t.right).is_empty());
+
+        let middle = ((left.scroll_y + left.view_h / 2.0) / crate::pane::ROW_H) as usize;
+        let start = t.item(&format!("{middle:02}k")) + egui::vec2(52.0, 0.0);
+        let top = egui::pos2(first.x, t.app.pane_rects[0].top());
+        t.drag(start, top, none);
+        for _ in 0..120 {
+            t.draw(vec![], none);
+            if t.app.panes[0].pane().scroll_y == 0.0 { break; }
+        }
+        t.release(top, none);
+        let expected: Vec<_> = (0..=middle).map(|i| t.left.join(format!("{i:02}k"))).collect();
+        assert_eq!(t.app.panes[0].pane().targets(), expected);
+    }
+
+    #[test]
+    fn drag_select_from_below_the_list_draws_the_highlight_and_keeps_clicks() {
+        let mut t = TwoPanes::new("marqueeBackground", &["a.txt", "b.txt", "c.txt"]);
+        let b = t.item("b.txt");
+        let c = t.item("c.txt");
+        let start = c + egui::vec2(70.0, 50.0);
+        let none = egui::Modifiers::NONE;
+        t.drag(start, b, none);
+        let overlay = t.ctx.global_style().visuals.selection.stroke.color.gamma_multiply(0.14);
+        let has_box = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(r) if r.fill == overlay && r.rect.contains(b) && r.rect.contains(start))
+        });
+        assert!(has_box(&t.draw(vec![], none)));
+        t.release(b, none);
+        assert!(!has_box(&t.draw(vec![], none)));
+        assert_eq!(t.app.panes[0].pane().targets(), [t.left.join("b.txt"), t.left.join("c.txt")]);
+
+        let row_blank = b + egui::vec2(52.0, 0.0);
+        for (pos, expected) in [(row_blank, 1), (start, 0)] {
+            t.draw(vec![egui::Event::PointerMoved(pos), button(pos, true)], none);
+            t.draw(vec![button(pos, false)], none);
+            assert_eq!(t.app.panes[0].pane().selected.len(), expected);
+        }
     }
 
     #[test]
