@@ -2788,7 +2788,7 @@ mod tests {
     }
 
     #[test]
-    fn address_bar_click_copies_the_displayed_folder() {
+    fn address_bar_edits_in_whitespace_and_keeps_folder_clicks() {
         fn click(t: &mut TwoPanes, at: egui::Pos2) -> Vec<String> {
             let events = vec![egui::Event::PointerMoved(at), button(at, true), button(at, false)];
             t.draw_and(events, egui::Modifiers::NONE, |ctx| {
@@ -2799,40 +2799,61 @@ mod tests {
             }).1
         }
 
-        // A relative path entered in the bar still copies as a full path.
+        fn crumb(t: &mut TwoPanes, label: &str) -> egui::Rect {
+            let frame = t.draw(vec![], egui::Modifiers::NONE);
+            let row = t.app.panes[1].pane().filter_rect.y_range();
+            frame.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect()).filter(|rect| row.contains(rect.center().y))
+                }
+                _ => None,
+            }).expect("visible breadcrumb in the second pane")
+        }
+
         let mut t = TwoPanes::new("address-bar", &["other.txt"]);
         t.app.show_sidebar = false;
         t.app.split_stacked = true;
         t.app.navigate(1, PathBuf::from("src"), true);
         t.settle();
-        let blank = t.app.panes[1].pane().filter_rect.left_center() - egui::vec2(32.0, 0.0);
-        assert_eq!(click(&mut t, blank), [std::env::current_dir().unwrap().join("src").display().to_string()]);
+
+        // A relative path entered in the bar still copies as a full path.
+        let current = crumb(&mut t, "src").center();
+        assert_eq!(click(&mut t, current), [std::env::current_dir().unwrap().join("src").display().to_string()]);
         assert!(t.app.panes[1].pane().path_edit.is_none());
-        assert!(click(&mut t, blank).is_empty());
+        assert!(click(&mut t, current).is_empty());
         assert_eq!(t.app.panes[1].pane().path_edit.as_deref(), Some("src"));
-        t.draw(vec![], egui::Modifiers::NONE);
         t.send(key(Key::Escape, egui::Modifiers::NONE));
         assert!(t.app.panes[1].pane().path_edit.is_none());
 
+        // A single click in the gap focuses the editor without overwriting the clipboard.
+        t.app.active = 0;
+        let blank = t.app.panes[1].pane().filter_rect.left_center() - egui::vec2(32.0, 0.0);
+        assert!(click(&mut t, blank).is_empty());
+        assert_eq!(t.app.active, 1);
+        assert_eq!(t.app.panes[1].pane().path_edit.as_deref(), Some("src"));
+        assert!(t.ctx.text_edit_focused());
         let folder = t.right.join("研究 資料");
         std::fs::create_dir(&folder).unwrap();
-        t.app.navigate(1, folder.clone(), true);
-        t.settle();
+        t.send(key(Key::A, egui::Modifiers::COMMAND));
+        t.send(egui::Event::Paste(folder.display().to_string()));
+        t.send(key(Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(t.app.panes[1].pane().path, folder);
+        assert!(t.app.panes[1].pane().path_edit.is_none());
+
         t.app.active = 0;
-        let frame = t.draw(vec![], egui::Modifiers::NONE);
-        let row = t.app.panes[1].pane().filter_rect.y_range();
-        let crumb = |label: &str| {
-            frame.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.visual_bounding_rect().center()).filter(|at| row.contains(at.y))
-                }
-                _ => None,
-            }).expect("visible breadcrumb in the second pane")
-        };
-        assert_eq!(click(&mut t, crumb("研究 資料")), [folder.display().to_string()]);
+        let current = crumb(&mut t, "研究 資料");
+        assert_eq!(click(&mut t, current.center()), [folder.display().to_string()]);
         assert_eq!(t.app.active, 1);
         assert!(t.app.panes[1].pane().path_edit.is_none());
-        assert!(click(&mut t, crumb("right")).is_empty());
+
+        let parent = crumb(&mut t, "right");
+        let gap = parent.right_center().lerp(current.left_center(), 0.5);
+        assert!(click(&mut t, gap).is_empty());
+        assert_eq!(t.app.panes[1].pane().path_edit.as_ref(), Some(&folder.display().to_string()));
+        t.send(key(Key::Escape, egui::Modifiers::NONE));
+        assert_eq!(t.app.panes[1].pane().path, folder);
+        assert!(t.app.panes[1].pane().path_edit.is_none());
+        assert!(click(&mut t, parent.center()).is_empty());
         assert_eq!(t.app.panes[1].pane().path, t.right);
     }
 
