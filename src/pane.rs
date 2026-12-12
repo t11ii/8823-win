@@ -698,7 +698,9 @@ impl Pane {
                     self.path_edit = None;
                 }
             } else {
-                let (bar, mut current_folder) = ui.allocate_exact_size(vec2(path_w, bar_h), Sense::click());
+                let (bar, background) = ui.allocate_exact_size(vec2(path_w, bar_h), Sense::click());
+                let mut edit_path = background.clicked();
+                background.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to edit path");
                 ui.painter().rect_filled(bar, 6.0, pal.surface);
                 let inner = bar.shrink2(vec2(8.0, 0.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -732,21 +734,24 @@ impl Pane {
                                     self.drop_at = Some((p.to_path_buf(), r.rect.expand2(vec2(3.0, 1.0)).intersect(bar), false));
                                 }
                                 if last {
-                                    current_folder |= r;
+                                    if r.double_clicked() {
+                                        edit_path = true;
+                                    } else if r.clicked() {
+                                        out.push(Action::CopyFolderPath(id));
+                                    }
+                                    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Click to copy folder path, double-click to edit");
                                 } else if r.clicked() {
                                     out.push(Action::Navigate(id, p.to_path_buf()));
                                 }
                             }
                         });
                     });
-                if current_folder.double_clicked() {
+                if edit_path {
+                    out.push(Action::Activate(id));
                     self.path_edit = Some(self.path.display().to_string());
-                } else if current_folder.clicked() {
-                    out.push(Action::CopyFolderPath(id));
+                    ui.ctx().request_discard("Focus the path editor before the next key press");
                 }
-                current_folder
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Click to copy folder path, double-click to edit");
             }
 
             let fid = ui.make_persistent_id("filter");
