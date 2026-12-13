@@ -1,6 +1,7 @@
 # App icon
 
-Source: `assets/icon/icon.svg` (1024×1024, macOS icon grid: body is the 824px rounded square).
+`assets/icon/icon.svg` shows a vermilion origami falcon on a yellow folder.
+The folder is 824 px wide on the 1024×1024 macOS icon grid.
 
 Regenerate the derived files after editing the SVG (needs Node with Playwright/Chromium and ImageMagick):
 
