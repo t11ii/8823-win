@@ -196,6 +196,16 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
+/// Load the white mask once. The toolbar tints it with the current theme on each draw.
+pub fn toolbar_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let png = include_bytes!("../assets/icon/toolbar.png");
+    let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png).expect("embedded toolbar logo").into_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let options = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+    ctx.load_texture("toolbar-logo", image, options)
+}
+
 // ---------------------------------------------------------------------------
 // Glyphs: 16px line icons drawn with the painter, so they stay crisp at any scale.
 

@@ -1,128 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <title>8823 — Vermilion Falcon Folder</title>
-  <defs>
-    <linearGradient id="tab" gradientUnits="userSpaceOnUse" x1="303" y1="148" x2="341" y2="408">
-      <stop offset="0.00" stop-color="#FFC51F"/>
-      <stop offset="0.50" stop-color="#F49A06"/>
-      <stop offset="1.00" stop-color="#DA770B"/>
-    </linearGradient>
-    <linearGradient id="cover" gradientUnits="userSpaceOnUse" x1="466" y1="271" x2="567" y2="882">
-      <stop offset="0.00" stop-color="#FFE889"/>
-      <stop offset="0.50" stop-color="#FFD75B"/>
-      <stop offset="1.00" stop-color="#FFB22B"/>
-    </linearGradient>
-    <linearGradient id="paper" gradientUnits="userSpaceOnUse" x1="321" y1="258" x2="321" y2="363">
-      <stop offset="0.00" stop-color="#FFFDF8"/>
-      <stop offset="1.00" stop-color="#FFF9E1"/>
-    </linearGradient>
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="15"/>
-    </filter>
-    <clipPath id="folder"><path d="M100 231C100 166 131 136 196 136H369C400 136 414 142 437 165L502 231H823C893 231 924 262 924 332V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z"/></clipPath>
-    <linearGradient id="fold1" gradientUnits="userSpaceOnUse" x1="357" y1="588" x2="475" y2="764">
-      <stop offset="0.00" stop-color="#FF6E4C"/>
-      <stop offset="1.00" stop-color="#E31526"/>
-    </linearGradient>
-    <linearGradient id="fold2" gradientUnits="userSpaceOnUse" x1="367" y1="586" x2="565" y2="678">
-      <stop offset="0.00" stop-color="#FF3022"/>
-      <stop offset="1.00" stop-color="#C51025"/>
-    </linearGradient>
-    <linearGradient id="fold3" gradientUnits="userSpaceOnUse" x1="317" y1="560" x2="456" y2="504">
-      <stop offset="0.00" stop-color="#C50F22"/>
-      <stop offset="1.00" stop-color="#710320"/>
-    </linearGradient>
-    <linearGradient id="fold4" gradientUnits="userSpaceOnUse" x1="254" y1="261" x2="516" y2="512">
-      <stop offset="0.00" stop-color="#FF6846"/>
-      <stop offset="1.00" stop-color="#D2131E"/>
-    </linearGradient>
-    <linearGradient id="fold5" gradientUnits="userSpaceOnUse" x1="222" y1="257" x2="363" y2="433">
-      <stop offset="0.00" stop-color="#FF8F63"/>
-      <stop offset="1.00" stop-color="#FF4B2E"/>
-    </linearGradient>
-    <linearGradient id="fold6" gradientUnits="userSpaceOnUse" x1="229" y1="357" x2="432" y2="522">
-      <stop offset="0.00" stop-color="#F5331B"/>
-      <stop offset="1.00" stop-color="#A0041A"/>
-    </linearGradient>
-    <linearGradient id="fold7" gradientUnits="userSpaceOnUse" x1="544" y1="461" x2="739" y2="612">
-      <stop offset="0.00" stop-color="#FF6940"/>
-      <stop offset="1.00" stop-color="#FF3221"/>
-    </linearGradient>
-    <linearGradient id="fold8" gradientUnits="userSpaceOnUse" x1="607" y1="485" x2="581" y2="662">
-      <stop offset="0.00" stop-color="#FF3723"/>
-      <stop offset="1.00" stop-color="#D2071F"/>
-    </linearGradient>
-    <linearGradient id="fold9" gradientUnits="userSpaceOnUse" x1="450" y1="502" x2="576" y2="606">
-      <stop offset="0.00" stop-color="#B21626"/>
-      <stop offset="1.00" stop-color="#940D20"/>
-    </linearGradient>
-    <linearGradient id="fold10" gradientUnits="userSpaceOnUse" x1="685" y1="587" x2="727" y2="717">
-      <stop offset="0.00" stop-color="#AE0F28"/>
-      <stop offset="0.50" stop-color="#EF2324"/>
-      <stop offset="1.00" stop-color="#FF4528"/>
-    </linearGradient>
-    <linearGradient id="fold11" gradientUnits="userSpaceOnUse" x1="657" y1="551" x2="741" y2="646">
-      <stop offset="0.00" stop-color="#711127"/>
-      <stop offset="1.00" stop-color="#380E29"/>
-    </linearGradient>
-    <linearGradient id="fold12" gradientUnits="userSpaceOnUse" x1="799" y1="693" x2="776" y2="767">
-      <stop offset="0.00" stop-color="#591827"/>
-      <stop offset="1.00" stop-color="#240E24"/>
-    </linearGradient>
-    <linearGradient id="fold13" gradientUnits="userSpaceOnUse" x1="802" y1="765" x2="801" y2="805">
-      <stop offset="0.00" stop-color="#8F202B"/>
-      <stop offset="1.00" stop-color="#361022"/>
-    </linearGradient>
-    <linearGradient id="fold14" gradientUnits="userSpaceOnUse" x1="588" y1="273" x2="693" y2="516">
-      <stop offset="0.00" stop-color="#FF8D51"/>
-      <stop offset="1.00" stop-color="#FF3C23"/>
-    </linearGradient>
-    <linearGradient id="fold15" gradientUnits="userSpaceOnUse" x1="523" y1="346" x2="564" y2="475">
-      <stop offset="0.00" stop-color="#FF623A"/>
-      <stop offset="1.00" stop-color="#D81523"/>
-    </linearGradient>
-    <linearGradient id="fold16" gradientUnits="userSpaceOnUse" x1="647" y1="375" x2="699" y2="334">
-      <stop offset="0.00" stop-color="#FF9B50"/>
-      <stop offset="0.50" stop-color="#FF663C"/>
-      <stop offset="1.00" stop-color="#FF9569"/>
-    </linearGradient>
-    <linearGradient id="fold17" gradientUnits="userSpaceOnUse" x1="535" y1="499" x2="576" y2="452">
-      <stop offset="0.00" stop-color="#C71022"/>
-      <stop offset="1.00" stop-color="#F9291E"/>
-    </linearGradient>
-  </defs>
-  <path fill="url(#tab)" d="M100 231C100 166 131 136 196 136H369C400 136 414 142 437 165L502 231H823C893 231 924 262 924 332V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z"/>
-  <g clip-path="url(#folder)">
-    <rect x="145" y="257" width="734" height="400" rx="49" fill="url(#paper)"/>
-    <rect x="145" y="287" width="734" height="350" rx="46" fill="#9A4600" opacity=".18"/>
-    <rect x="145" y="292" width="734" height="350" rx="46" fill="#FFFFFF"/>
-    <path d="M100 415C100 358 128 330 185 330H357C386 330 398 326 417 313L448 292Q468 278 497 278H836C897 278 924 306 924 366V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z" transform="translate(0 -5)" filter="url(#shadow)" fill="#9A4600" opacity=".22"/>
-    <path fill="url(#cover)" d="M100 415C100 358 128 330 185 330H357C386 330 398 326 417 313L448 292Q468 278 497 278H836C897 278 924 306 924 366V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z" stroke="#fff" stroke-opacity=".43" stroke-width="5"/>
-    <path fill="none" d="M100 231C100 166 131 136 196 136H369C400 136 414 142 437 165L502 231H823C893 231 924 262 924 332V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z" stroke="#CE8004" stroke-opacity=".36" stroke-width="7"/>
-  </g>
-  <g transform="translate(105 207) scale(.782)">
-    <path d="M552 164L738 429L723 488L803 576L808 685L850 761L761 809L781 759L752 739L653 698L488 740L169 594L461 507L217 312L193 208L292 235L519 426Z" fill="#762011" transform="translate(0 19)" opacity="0.21" filter="url(#shadow)"/>
-    <!-- Far wing -->
-    <path d="M169 594L516 498L686 694L488 740Z" fill="url(#fold1)"/>
-    <path d="M169 594L505 561L686 694Z" fill="url(#fold2)"/>
-    <path d="M169 594L516 498L505 561Z" fill="url(#fold3)"/>
-    <!-- Tail -->
-    <path d="M193 208L292 235L509 418L641 668L217 312Z" fill="url(#fold4)"/>
-    <path d="M193 208L292 235L394 445L217 312Z" fill="url(#fold5)"/>
-    <path d="M193 208L394 445L641 668L217 312Z" fill="url(#fold6)"/>
-    <!-- Body -->
-    <path d="M394 445L623 388L720 484L803 576L808 685L752 739L602 678Z" fill="url(#fold7)"/>
-    <path d="M394 445L673 498L602 678Z" fill="url(#fold8)"/>
-    <path d="M394 445L602 678L546 558Z" fill="url(#fold9)"/>
-    <path d="M602 678L653 536L752 739Z" fill="url(#fold10)"/>
-    <!-- Hood and beak -->
-    <path d="M676 502L780 652L703 631L668 593L594 602Z" fill="url(#fold11)"/>
-    <path d="M713 555.5L755 616L714 601Z" fill="#FFF7E2"/>
-    <path d="M808 685L850 761L761 809L781 759L752 739Z" fill="url(#fold12)"/>
-    <path d="M850 761L761 809L781 759Z" fill="url(#fold13)"/>
-    <!-- Front wing -->
-    <path d="M552 164L738 429L717 512L512 475Z" fill="url(#fold14)"/>
-    <path d="M552 164L717 512L512 475Z" fill="url(#fold15)"/>
-    <path d="M552 164L738 429L717 512Z" fill="url(#fold16)"/>
-    <path d="M512 475L717 512L394 445Z" fill="url(#fold17)"/>
+  <title>8823 — Flat Falcon Folder</title>
+  <path fill="#EFA224" d="M100 231C100 166 131 136 196 136H369C400 136 414 142 437 165L502 231H823C893 231 924 262 924 332V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z"/>
+  <rect x="148" y="253" width="729" height="400" rx="43" fill="#FFF3D9"/>
+  <path fill="#FFD466" d="M100 399C100 350 129 320 181 320H355Q396 320 423 302L459 277Q478 264 509 264H839C895 264 924 295 924 351V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z"/>
+  <g transform="translate(103 201) scale(.784)">
+    <path fill="#E9412F" d="M552 164L738 429L723 488L803 576L808 685L850 761L761 809L781 759L752 739L653 698L488 740L169 594L461 507L217 312L193 208L292 235L519 426Z"/>
+    <path fill="#F76F53" d="M193 208L292 235L519 426L465 494Z"/>
+    <path fill="#B9312B" d="M169 594L461 507L584 626Z"/>
+    <path fill="#F8674C" d="M552 164L738 429L717 510L512 473Z"/>
+    <path fill="#EE5340" d="M552 164L738 429L717 510Z"/>
+    <path fill="#CB342A" d="M461 507L512 473L717 510L593 612Z"/>
+    <path fill="#592429" d="M674 515L773 650L704 627L671 588L613 599Z"/>
+    <path fill="#FFF3D9" d="M710 550L756 619L710 601Z"/>
+    <path fill="#592429" d="M808 685L850 761L761 809L781 759L752 739Z"/>
   </g>
 </svg>
