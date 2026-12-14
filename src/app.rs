@@ -73,6 +73,7 @@ pub struct App {
     split_stacked: bool,
     /// The sidebar (favorites, volumes, recent folders) is shown.
     show_sidebar: bool,
+    toolbar_logo: egui::TextureHandle,
     thumbs: crate::thumbs::Thumbs,
     ui_zoom: f32,
     type_to_filter: bool,
@@ -255,6 +256,7 @@ impl App {
             tabs_vertical: false,
             split_stacked: false,
             show_sidebar: true,
+            toolbar_logo: theme::toolbar_logo(&cc.egui_ctx),
             thumbs: crate::thumbs::Thumbs::new(),
             ui_zoom,
             type_to_filter: true,
@@ -891,9 +893,11 @@ impl App {
     /// Lay out the window controls before the side panels or the scrollable tab strip.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let tabs_on_top = !self.dual && !self.tabs_vertical;
-        let frame = egui::Frame::new().fill(theme::pal(ui).bg).inner_margin(egui::Margin::symmetric(10, 5));
+        let pal = theme::pal(ui);
+        let frame = egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 5));
         egui::Panel::top("toolbar").exact_size(38.0).frame(frame).show_separator_line(false).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
+                ui.add(egui::Image::new(&self.toolbar_logo).max_width(18.0).tint(pal.weak));
                 let tip = format!("{} sidebar ({})", if self.show_sidebar { "Hide" } else { "Show" }, crate::plat::keys("Ctrl+B"));
                 if icon_button(ui, Icon::Sidebar, self.show_sidebar, &tip) {
                     self.show_sidebar = !self.show_sidebar;
@@ -2257,21 +2261,22 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, tip: &str) -> bool
             p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
             p.line_segment([egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)], st);
         }
-        Icon::Sidebar => {
-            // A window with its side column marked off, and two entries in the column.
+        Icon::Sidebar | Icon::Preview => {
+            use egui::emath::GuiRounding as _;
+            // Snap the offsets before mirroring. Snapping absolute positions can shift
+            // an odd-pixel divider one pixel farther into one panel than the other.
+            let scale = ui.pixels_per_point();
+            let r = r.round_to_pixels(scale);
             p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
-            let x = r.left() + 6.0;
-            p.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], st);
-            for y in [r.top() + 4.0, r.top() + 7.0] {
-                p.line_segment([egui::pos2(r.left() + 2.5, y), egui::pos2(x - 2.0, y)], egui::Stroke::new(1.0, c));
+            let x = |inset: f32| if matches!(icon, Icon::Sidebar) { r.left() + inset } else { r.right() - inset };
+            let mut divider = 6.0;
+            st.round_center_to_pixel(scale, &mut divider);
+            p.line_segment([egui::pos2(x(divider), r.top()), egui::pos2(x(divider), r.bottom())], st);
+            let start = x(2.5_f32.round_to_pixels(scale));
+            let end = x(4.5_f32.round_to_pixels(scale));
+            for y in [r.center().y - 1.5, r.center().y + 1.5] {
+                p.line_segment([egui::pos2(start, y), egui::pos2(end, y)], egui::Stroke::new(1.0, c));
             }
-        }
-        Icon::Preview => {
-            // The sidebar's mirror image: the column is on the right, and holds a picture.
-            p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
-            let x = r.right() - 7.0;
-            p.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], st);
-            p.rect_filled(egui::Rect::from_min_max(egui::pos2(x + 2.0, r.top() + 3.0), egui::pos2(r.right() - 2.5, r.top() + 6.5)), 0.5, c);
         }
         Icon::TabsSide(left) => {
             p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
@@ -2445,6 +2450,7 @@ mod tests {
                     app.panes[0].tabs.push(Tab { id, pane: Pane::new(path) });
                 }
                 app.next_tab_id = 8;
+                let logo = egui::pos2(19.0, 19.0);
                 let mut button_rects = [None; 2];
                 let mut draw = |app: &mut App, click: Option<egui::Pos2>| {
                     let events = click.map(|p| vec![egui::Event::PointerMoved(p), button(p, true), button(p, false)]).unwrap_or_default();
@@ -2458,9 +2464,12 @@ mod tests {
                         app.ui(ui, &mut frame);
                         preview = egui::containers::panel::PanelState::load(ui.ctx(), ui.make_persistent_id("preview")).map(|s| s.outer_rect);
                     });
-                    if let Some(at) = click {
+                    if click == Some(logo) {
+                        assert!(ctx.interaction_snapshot(|i| i.clicked.is_none()), "the logo is decorative");
+                    } else if let Some(at) = click {
                         let id = ctx.interaction_snapshot(|i| i.clicked).expect("clicked a toolbar button");
                         let rect = ctx.read_response(id).unwrap().interact_rect;
+                        assert_eq!(rect.size(), egui::vec2(28.0, 26.0));
                         let first = button_rects[usize::from(at.x > width * 0.5)].get_or_insert(rect);
                         assert_eq!(*first, rect, "the whole click target stays in place");
                     }
@@ -2472,14 +2481,15 @@ mod tests {
                     preview
                 };
                 let lists = |app: &App| if dual { app.pane_rects[0].union(app.pane_rects[1]) } else { app.pane_rects[0] };
-                let left = egui::pos2(24.0, 20.0);
+                let left = egui::pos2(50.0, 20.0);
                 let right = egui::pos2(width - 24.0, 20.0);
 
                 draw(&mut app, None);
                 for sidebar in [false, true] {
                     draw(&mut app, Some(left));
                     assert_eq!(app.show_sidebar, sidebar, "left toggle at {left:?}, width {width}");
-                    draw(&mut app, None);
+                    draw(&mut app, Some(logo));
+                    assert_eq!(app.show_sidebar, sidebar, "clicking the logo does not toggle the sidebar");
                     let before = lists(&app);
                     draw(&mut app, Some(right));
                     assert!(app.preview.is_some(), "right toggle at {right:?}, width {width}");

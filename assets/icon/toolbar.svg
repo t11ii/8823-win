@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 136 824 746">
+  <title>8823 — One-Color Falcon Folder</title>
+  <defs>
+    <mask id="cutouts" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="white"/>
+      <path fill="black" d="M148 319V302Q148 253 204 253H816Q854 253 868 278H516Q480 278 455 295L424 315Q404 330 360 330H148Z"/>
+      <g transform="translate(103 201) scale(.784)">
+        <path fill="black" d="M552 164L738 429L723 488L803 576L808 685L850 761L761 809L781 759L752 739L653 698L488 740L169 594L461 507L217 312L193 208L292 235L519 426Z"/>
+        <path fill="white" d="M225 257L526 463L476 478Z"/>
+        <path fill="white" d="M205 592L467 533L562 609Z"/>
+        <path fill="white" d="M558 207L622 434L702 490L558 459Z"/>
+        <path fill="white" d="M674 515L773 650L704 627L671 588L613 599Z"/>
+        <path fill="black" d="M710 550L756 619L710 601Z"/>
+      </g>
+    </mask>
+  </defs>
+  <path d="M100 231C100 166 131 136 196 136H369C400 136 414 142 437 165L502 231H823C893 231 924 262 924 332V776C924 849 888 882 818 882H206C136 882 100 849 100 776Z" fill="#FFFFFF" mask="url(#cutouts)"/>
+</svg>
