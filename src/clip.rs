@@ -285,7 +285,7 @@ pub(crate) mod win {
     }
 
     /// A movable global block holding `bytes`, as the clipboard wants its data.
-    unsafe fn global(bytes: &[u8]) -> Option<HGLOBAL> {
+    pub(crate) unsafe fn global(bytes: &[u8]) -> Option<HGLOBAL> {
         unsafe {
             let h = GlobalAlloc(GHND, bytes.len());
             if h.is_null() {
@@ -357,10 +357,9 @@ pub(crate) mod win {
         true
     }
 
-    pub fn files() -> Option<Files> {
-        let _open = Open::new()?;
+    /// Copy the names while the clipboard or the OLE data object still owns the HDROP.
+    pub(crate) unsafe fn read_hdrop(list: *mut c_void) -> Option<Vec<PathBuf>> {
         unsafe {
-            let list = GetClipboardData(CF_HDROP as u32) as *mut c_void;
             if list.is_null() {
                 return None;
             }
@@ -370,8 +369,19 @@ pub(crate) mod win {
                 let len = DragQueryFileW(list, i, null_mut(), 0) as usize;
                 let mut name = vec![0u16; len + 1];
                 let got = DragQueryFileW(list, i, name.as_mut_ptr(), name.len() as u32) as usize;
-                paths.push(PathBuf::from(OsString::from_wide(&name[..got.min(len)])));
+                if got == 0 || got != len {
+                    return None;
+                }
+                paths.push(PathBuf::from(OsString::from_wide(&name[..got])));
             }
+            (!paths.is_empty()).then_some(paths)
+        }
+    }
+
+    pub fn files() -> Option<Files> {
+        let _open = Open::new()?;
+        unsafe {
+            let paths = read_hdrop(GetClipboardData(CF_HDROP as u32))?;
             let effect = get(drop_effect_format()).and_then(|b| Some(u32::from_ne_bytes(b.get(..4)?.try_into().ok()?)));
             Some(Files { paths, cut: effect.is_some_and(|e| e & DROPEFFECT_MOVE != 0) })
         }

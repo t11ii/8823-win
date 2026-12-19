@@ -168,7 +168,7 @@ pub(crate) mod win {
 
     fn start(hwnd: HWND, paths: &[PathBuf]) -> bool {
         unsafe {
-            // winit initialized OLE on this thread when it registered the window as a drop target.
+            // The window's drop target initialized OLE on this thread.
             let items = Pidls(paths.iter().map(|p| ILCreateFromPathW(wide(p).as_ptr())).collect());
             if items.0.is_empty() || items.0.iter().any(|p| p.is_null()) {
                 return false;

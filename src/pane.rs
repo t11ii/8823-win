@@ -141,12 +141,10 @@ pub struct Pane {
     pub per_row: usize,
     /// The window shows a second pane, so items can be sent there. Set by the app.
     pub has_other: bool,
-    /// Where the pointer is while it drags files over the window. Set by the app.
-    pub drag_pos: Option<egui::Pos2>,
-    /// The folder under that pointer, a place to drop the files, and where it is drawn:
-    /// a folder in the list or a part of the address bar. `true` for one in the list, which
-    /// opens when the files are held over it. Found anew each time the pane is drawn.
-    pub drop_at: Option<(PathBuf, Rect, bool)>,
+    /// Windows may deliver a whole drop between frames, without moving egui's pointer.
+    pub collect_drops: bool,
+    /// Visible folders and breadcrumbs. Only folders open when hovered over.
+    pub drop_zones: Vec<(Rect, PathBuf, bool)>,
 }
 
 /// Things a pane asks the app to do; applied after the frame's UI is built.
@@ -242,8 +240,8 @@ impl Pane {
             gallery: false,
             per_row: 1,
             has_other: false,
-            drag_pos: None,
-            drop_at: None,
+            collect_drops: false,
+            drop_zones: Vec::new(),
         }
     }
 
@@ -502,7 +500,7 @@ impl Pane {
         thumbs: &mut Thumbs,
         out: &mut Vec<Action>,
     ) {
-        self.drop_at = None;
+        self.drop_zones.clear();
         self.header_ui(ui, id, show_hidden, out);
         ui.add_space(2.0);
         if self.gallery {
@@ -730,8 +728,8 @@ impl Pane {
                                 let text = egui::RichText::new(label).color(if last { pal.strong } else { pal.weak });
                                 let r = ui.add(egui::Button::new(text).frame(false));
                                 // Dragged files can be dropped on a folder of the path.
-                                if self.drag_pos.is_some_and(|pos| r.rect.contains(pos) && inner.contains(pos)) {
-                                    self.drop_at = Some((p.to_path_buf(), r.rect.expand2(vec2(3.0, 1.0)).intersect(bar), false));
+                                if self.collect_drops && r.rect.intersects(inner) {
+                                    self.drop_zones.push((r.rect.intersect(inner), p.to_path_buf(), false));
                                 }
                                 if last {
                                     if r.double_clicked() {
@@ -1028,8 +1026,8 @@ impl Pane {
     fn item_interact(&mut self, ui: &mut egui::Ui, resp: &egui::Response, id: usize, vi: usize, ei: usize, out: &mut Vec<Action>) {
         let is_dir = self.entries[ei].is_dir;
         // Dragged files can be dropped on a folder.
-        if is_dir && self.drag_pos.is_some_and(|pos| resp.rect.contains(pos) && ui.clip_rect().contains(pos)) {
-            self.drop_at = Some((self.entries[ei].path.clone(), resp.rect.intersect(ui.clip_rect()), true));
+        if is_dir && self.collect_drops && resp.rect.intersects(ui.clip_rect()) {
+            self.drop_zones.push((resp.rect.intersect(ui.clip_rect()), self.entries[ei].path.clone(), true));
         }
         if resp.clicked() || resp.secondary_clicked() {
             out.push(Action::Activate(id));
