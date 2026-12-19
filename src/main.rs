@@ -38,7 +38,8 @@ fn app_viewport() -> eframe::egui::ViewportBuilder {
         .with_title(title)
         .with_inner_size([1100.0, 700.0])
         .with_min_inner_size(app::MIN_SIZE)
-        .with_drag_and_drop(true);
+        // On Windows our own OLE target receives the exact drop point, keys and allowed effects.
+        .with_drag_and_drop(!cfg!(windows));
     viewport.icon = app_icon();
     viewport
 }

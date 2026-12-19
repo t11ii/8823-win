@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+#[cfg(any(windows, test))]
+mod incoming;
+
 enum Dialog {
     NewFolder { pane: usize, name: String, focus: bool },
     ConfirmDelete { paths: Vec<PathBuf> },
@@ -120,7 +123,11 @@ pub struct App {
     file_drag: Option<FileDrag>,
     /// Folders drawn in this frame that dragged files can be dropped on, and where: folders
     /// in the lists, tabs, sidebar places, parts of the address bars. Later ones lie on top.
-    drop_zones: Vec<(egui::Rect, PathBuf, Spring)>,
+    drop_zones: Vec<DropZone>,
+    #[cfg(any(windows, test))]
+    incoming: std::rc::Rc<std::cell::RefCell<incoming::Inbox>>,
+    #[cfg(windows)]
+    drop_target: Option<incoming::win::Registration>,
     /// How long dragged files are held over a folder or a tab before it opens.
     spring_after: std::time::Duration,
     /// A tab being dragged in dual-pane view.
@@ -145,10 +152,7 @@ struct DragOut {
     released: Option<std::time::Instant>,
 }
 
-/// A pane's selection, dragged inside the window. Released over a folder (one in a list, a
-/// tab, a place in the sidebar, a part of an address bar, or the other pane as a whole), the
-/// files move or are copied there. If the pointer leaves the window instead, the drag is
-/// handed to the OS (`DragOut`) and can end in another app.
+/// A selection from a pane or Explorer. Only a drag started here can be handed to DragOut.
 struct FileDrag {
     paths: Vec<PathBuf>,
     /// False once the drag was cancelled or handed to the OS; it then only waits for the release.
@@ -168,6 +172,28 @@ enum Spring {
     Tab(usize, u64),
     /// Open the folder in the pane.
     Folder(usize),
+}
+
+struct DropZone {
+    rect: egui::Rect,
+    /// A search listing has no destination, but its individual folders still do.
+    folder: Option<PathBuf>,
+    spring: Spring,
+}
+
+impl DropZone {
+    fn at(zones: &[Self], pos: Option<egui::Pos2>) -> Option<&Self> {
+        let pos = pos?;
+        zones.iter().rev().find(|zone| zone.rect.contains(pos))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DropOptions {
+    copy_key: bool,
+    move_key: bool,
+    can_copy: bool,
+    can_move: bool,
 }
 
 struct DropDest {
@@ -197,7 +223,13 @@ enum OnDrop {
 }
 
 impl FileDrag {
-    fn drop_on(&mut self, folder: &Path, m: egui::Modifiers) -> OnDrop {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, live: true, dest: None, held_over: None }
+    }
+
+    fn drop_on(&mut self, target: Option<&DropZone>, opts: DropOptions) -> OnDrop {
+        let Some(zone) = target else { return OnDrop::Nothing };
+        let Some(folder) = zone.folder.as_deref() else { return OnDrop::Refused };
         if self.dest.as_ref().is_none_or(|d| d.folder != folder) {
             self.dest = Some(DropDest {
                 folder: folder.to_path_buf(),
@@ -209,14 +241,78 @@ impl FileDrag {
         let dest = self.dest.as_ref().unwrap();
         // As in Explorer and Finder: move within a volume, copy to another one, unless a key
         // says otherwise.
-        let (copy_key, move_key) = copy_move_keys(m);
-        let copy = copy_key || (!move_key && !dest.same_volume);
-        match (dest.inside, copy, dest.holds_all) {
-            (true, ..) => OnDrop::Refused,
-            (false, true, _) => OnDrop::Copy,
-            (false, false, true) => OnDrop::Nothing,
-            (false, false, false) => OnDrop::Move,
+        // Respect the source's allowed effects. Never promote a copy to a move.
+        let copy = opts.copy_key || (!opts.move_key && (!dest.same_volume || !opts.can_move));
+        if dest.inside || (copy && !opts.can_copy) || (!copy && !opts.can_move) {
+            OnDrop::Refused
+        } else if copy {
+            OnDrop::Copy
+        } else if dest.holds_all {
+            OnDrop::Nothing
+        } else {
+            OnDrop::Move
         }
+    }
+
+    fn release(self, target: Option<&DropZone>, action: OnDrop) -> Option<fsx::Transfer> {
+        let mv = match action {
+            OnDrop::Copy => false,
+            OnDrop::Move => true,
+            OnDrop::Refused | OnDrop::Nothing => return None,
+        };
+        Some(fsx::Transfer { sources: self.paths, dest: target?.folder.clone()?, mv })
+    }
+
+    /// Draw the same feedback and run the same hover timer for both kinds of drag.
+    fn hover(
+        &mut self,
+        ui: &egui::Ui,
+        pos: egui::Pos2,
+        target: Option<&DropZone>,
+        action: OnDrop,
+        wait: std::time::Duration,
+    ) -> Option<(PathBuf, Spring)> {
+        let what = match self.paths.as_slice() {
+            [one] => one.file_name().map(crate::text::display_name).unwrap_or_else(|| one.display().to_string()),
+            many => format!("{} items", many.len()),
+        };
+        let to = target.and_then(|zone| zone.folder.as_ref()).map_or_else(String::new, |folder| {
+            folder.file_name().map(crate::text::display_name).unwrap_or_else(|| folder.display().to_string())
+        });
+        let (text, cursor) = match action {
+            OnDrop::Copy => (format!("Copy {what} to {to}"), egui::CursorIcon::Copy),
+            OnDrop::Move => (format!("Move {what} to {to}"), egui::CursorIcon::Grabbing),
+            OnDrop::Refused => (what, egui::CursorIcon::NoDrop),
+            OnDrop::Nothing => (what, egui::CursorIcon::Grabbing),
+        };
+        ui.ctx().set_cursor_icon(cursor);
+        if let Some(zone) = target && matches!(action, OnDrop::Copy | OnDrop::Move) {
+            let rect = zone.rect;
+            let pal = theme::pal(ui);
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-target")));
+            let radius = if rect.height() > 60.0 { 8.0 } else { 5.0 };
+            painter.rect_filled(rect, radius, pal.accent.gamma_multiply(0.08));
+            painter.rect_stroke(rect, radius, egui::Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
+        }
+        drag_label(ui, pos, &text);
+
+        let Some(zone) = target.filter(|z| z.spring != Spring::No && action != OnDrop::Refused) else {
+            self.held_over = None;
+            return None;
+        };
+        let folder = zone.folder.as_ref()?;
+        let since = match &self.held_over {
+            Some((held, on, since)) if held == folder && *on == zone.spring => *since,
+            _ => std::time::Instant::now(),
+        };
+        let remaining = wait.saturating_sub(since.elapsed());
+        if !remaining.is_zero() {
+            self.held_over = Some((folder.clone(), zone.spring, since));
+            ui.ctx().request_repaint_after(remaining);
+            return None;
+        }
+        self.held_over = None;
+        Some((folder.clone(), zone.spring))
     }
 }
 
@@ -287,6 +383,10 @@ impl App {
             pane_rects: [egui::Rect::NOTHING; 2],
             file_drag: None,
             drop_zones: Vec::new(),
+            #[cfg(any(windows, test))]
+            incoming: Default::default(),
+            #[cfg(windows)]
+            drop_target: None,
             spring_after: std::time::Duration::from_millis(900),
             tab_drag: None,
             tab_pressed: false,
@@ -311,6 +411,11 @@ impl App {
         }
         if app.font.is_none() {
             app.status = "No Japanese font found; set FONT_8823 to a .ttf/.ttc path".into();
+        }
+        #[cfg(windows)]
+        match incoming::win::Registration::new(cc, app.incoming.clone()) {
+            Ok(target) => app.drop_target = target,
+            Err(err) => app.status = format!("Could not enable Explorer drops: {err}"),
         }
         app.publish_favorites();
         app.load(0);
@@ -748,13 +853,14 @@ impl App {
         }
 
         // Dragged files can be dropped on a tab, into its folder.
-        if self.file_drag.as_ref().is_some_and(|d| d.live) {
+        if self.collect_drops() {
             let visible = ui.clip_rect();
             let group = &self.panes[p];
             for (i, (rect, tab)) in rects.iter().zip(&group.tabs).enumerate() {
-                if tab.pane.search.is_none() && visible.intersects(*rect) {
+                if visible.intersects(*rect) {
                     let spring = if i == group.selected { Spring::No } else { Spring::Tab(p, tab.id) };
-                    self.drop_zones.push((rect.intersect(visible), tab.pane.path.clone(), spring));
+                    let folder = tab.pane.search.is_none().then(|| tab.pane.path.clone());
+                    self.drop_zones.push(DropZone { rect: rect.intersect(visible), folder, spring });
                 }
             }
         }
@@ -849,18 +955,31 @@ impl App {
             .show(ui, |ui| self.tab_bar(ui, p, true));
     }
 
+    fn collect_drops(&self) -> bool {
+        cfg!(any(windows, test)) || self.file_drag.as_ref().is_some_and(|d| d.live)
+    }
+
+    fn record_pane(&mut self, p: usize, rect: egui::Rect) {
+        self.pane_rects[p] = rect;
+        if self.collect_drops() {
+            let pane = self.panes[p].pane();
+            let folder = pane.search.is_none().then(|| pane.path.clone());
+            self.drop_zones.push(DropZone { rect, folder, spring: Spring::No });
+        }
+    }
+
     fn pane_ui(&mut self, ui: &mut egui::Ui, p: usize, actions: &mut Vec<Action>) {
-        let dragging = self.file_drag.as_ref().is_some_and(|d| d.live);
+        let collect_drops = self.collect_drops();
         let group = &mut self.panes[p];
         let tab = &mut group.tabs[group.selected];
         tab.pane.has_other = self.dual;
-        tab.pane.drag_pos = if dragging { ui.ctx().pointer_interact_pos() } else { None };
+        tab.pane.collect_drops = collect_drops;
         let scope = egui::Id::unique(("pane-tab", tab.id));
         ui.scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
             tab.pane.ui(ui, p, self.active == p, self.show_hidden, &mut self.thumbs, actions);
         });
-        if let Some((folder, rect, opens)) = tab.pane.drop_at.take() {
-            self.drop_zones.push((rect, folder, if opens { Spring::Folder(p) } else { Spring::No }));
+        for (rect, folder, opens) in tab.pane.drop_zones.drain(..) {
+            self.drop_zones.push(DropZone { rect, folder: Some(folder), spring: if opens { Spring::Folder(p) } else { Spring::No } });
         }
     }
 
@@ -870,7 +989,7 @@ impl App {
             self.load(p);
         }
         let area = ui.available_rect_before_wrap();
-        self.pane_rects[p] = area;
+        self.record_pane(p, area);
         let pos = ui.ctx().pointer_interact_pos();
         let takes_drop = pos.is_some_and(|pos| area.contains(pos)) && self.tab_drag.as_ref().is_some_and(|d| d.live && d.from != p);
         ui.shrink_clip_rect(area.expand(1.0));
@@ -1160,7 +1279,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        self.file_drag = Some(FileDrag { paths, live: true, dest: None, held_over: None });
+        self.file_drag = Some(FileDrag::new(paths));
     }
 
     /// Hand the files to the OS as a drag that can leave the window (see `dragout.rs`).
@@ -1172,42 +1291,7 @@ impl App {
         }
     }
 
-    /// The pane under the pointer.
-    fn pane_at(&self, pos: egui::Pos2) -> Option<usize> {
-        (0..2).find(|&p| self.pane_rects[p].contains(pos))
-    }
-
-    /// The folder that files dragged to `pos` would go into, and the part of the window that
-    /// stands for it: the smallest thing drawn there that is a folder, down to the pane.
-    /// `None` for the folder of a pane that shows search results, which are no folder.
-    fn drop_target(&self, pos: egui::Pos2) -> Option<(Option<PathBuf>, egui::Rect, Spring)> {
-        if let Some((rect, folder, spring)) = self.drop_zones.iter().rev().find(|(rect, ..)| rect.contains(pos)) {
-            return Some((Some(folder.clone()), *rect, *spring));
-        }
-        let p = self.pane_at(pos)?;
-        let pane = self.panes[p].pane();
-        Some((pane.search.is_none().then(|| pane.path.clone()), self.pane_rects[p], Spring::No))
-    }
-
-    /// Dragged files held still over a tab or a folder in a list for a moment open it.
-    fn spring(&mut self, ctx: &egui::Context, over: Option<(PathBuf, Spring)>) {
-        let wait = self.spring_after;
-        let Some(drag) = &mut self.file_drag else { return };
-        let Some((folder, spring)) = over.filter(|(_, spring)| *spring != Spring::No) else {
-            drag.held_over = None;
-            return;
-        };
-        let since = match &drag.held_over {
-            Some((held, on, since)) if *held == folder && *on == spring => *since,
-            _ => std::time::Instant::now(),
-        };
-        if since.elapsed() < wait {
-            drag.held_over = Some((folder, spring, since));
-            // The pointer may well be at rest: come back when the time is up.
-            ctx.request_repaint_after(wait - since.elapsed());
-            return;
-        }
-        drag.held_over = None;
+    fn open_spring(&mut self, folder: PathBuf, spring: Spring) {
         match spring {
             Spring::Tab(p, id) => {
                 if let Some(i) = self.panes[p].tabs.iter().position(|tab| tab.id == id) {
@@ -1219,68 +1303,31 @@ impl App {
         }
     }
 
-    /// Each frame of a file drag: drop the files where the button was released, pass the drag
-    /// to the OS once it leaves the window, and show what is carried and where it would go.
+    /// A drag originating in a pane uses egui's pointer until it leaves the window.
     fn file_drag_tick(&mut self, ui: &egui::Ui, frame: &eframe::Frame) {
-        let Some(drag) = &self.file_drag else { return };
-        let live = drag.live;
+        let Some(drag) = &mut self.file_drag else { return };
         let (down, pos, modifiers, inside) = ui.input(|i| {
             // The outermost pixels count as outside. A maximised or full-screen window has
             // nothing beyond them, yet the taskbar or the Dock may be waiting right there.
             let inside = i.focused && i.pointer.latest_pos().is_some_and(|p| i.content_rect().shrink(2.0).contains(p));
             (i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers, inside)
         });
-        let target = pos.filter(|_| live).and_then(|pos| self.drop_target(pos));
-        let drag = self.file_drag.as_mut().unwrap();
-        let drop = target.as_ref().map(|(folder, ..)| match folder {
-            Some(folder) => drag.drop_on(folder, modifiers),
-            None => OnDrop::Refused,
-        });
+        let (copy_key, move_key) = copy_move_keys(modifiers);
+        let target = DropZone::at(&self.drop_zones, pos.filter(|_| drag.live));
+        let action = drag.drop_on(target, DropOptions { copy_key, move_key, can_copy: true, can_move: true });
         if !down {
             let drag = self.file_drag.take().unwrap();
-            if let (Some((Some(folder), ..)), Some(OnDrop::Copy | OnDrop::Move)) = (target, drop) {
-                self.transfer(drag.paths, folder, drop == Some(OnDrop::Move), None);
+            if let Some(job) = drag.release(target, action) {
+                self.transfer(job.sources, job.dest, job.mv, None);
             }
-            return;
-        }
-        if !live {
-            return;
-        }
-        // Not a folder the files cannot go into (one of themselves).
-        let over = target.as_ref().filter(|_| inside && drop != Some(OnDrop::Refused)).and_then(|(folder, _, spring)| Some((folder.clone()?, *spring)));
-        self.spring(ui.ctx(), over);
-        let drag = self.file_drag.as_mut().unwrap();
-        if !inside {
+        } else if drag.live && !inside {
             drag.live = false;
             let paths = std::mem::take(&mut drag.paths);
             self.start_drag_out(frame, paths);
-            return;
-        }
-        let what = match drag.paths.as_slice() {
-            [one] => one.file_name().map(crate::text::display_name).unwrap_or_else(|| one.display().to_string()),
-            many => format!("{} items", many.len()),
-        };
-        let to = match &target {
-            Some((Some(folder), ..)) => folder.file_name().map(crate::text::display_name).unwrap_or_else(|| folder.display().to_string()),
-            _ => String::new(),
-        };
-        let (text, cursor) = match drop {
-            Some(OnDrop::Copy) => (format!("Copy {what} to {to}"), egui::CursorIcon::Copy),
-            Some(OnDrop::Move) => (format!("Move {what} to {to}"), egui::CursorIcon::Grabbing),
-            Some(OnDrop::Refused) => (what, egui::CursorIcon::NoDrop),
-            Some(OnDrop::Nothing) | None => (what, egui::CursorIcon::Grabbing),
-        };
-        ui.ctx().set_cursor_icon(cursor);
-        if let (Some((_, rect, _)), Some(OnDrop::Copy | OnDrop::Move)) = (&target, drop) {
-            // Above the lists, below the label that follows the pointer.
-            let pal = theme::pal(ui);
-            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-target")));
-            let radius = if rect.height() > 60.0 { 8.0 } else { 5.0 };
-            painter.rect_filled(*rect, radius, pal.accent.gamma_multiply(0.08));
-            painter.rect_stroke(*rect, radius, egui::Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
-        }
-        if let Some(pos) = pos {
-            drag_label(ui, pos, &text);
+        } else if drag.live && let Some(pos) = pos
+            && let Some((folder, spring)) = drag.hover(ui, pos, target, action, self.spring_after)
+        {
+            self.open_spring(folder, spring);
         }
     }
 
@@ -1662,12 +1709,14 @@ impl App {
             }
         }
 
-        // Files dropped from Explorer/Finder are copied into the active folder. Our own drag
-        // dropped back onto the window is ignored (it would duplicate the files in place).
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        let own = self.drag_out.as_ref().is_some_and(|d| dropped.iter().all(|p| d.paths.contains(p)));
-        if !dropped.is_empty() && !own {
-            self.transfer(dropped, self.panes[self.active].pane().path.clone(), false, None);
+        // Windows receives drops through its OLE target. Keep Finder's existing copy behavior.
+        #[cfg(not(windows))]
+        {
+            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+            let own = self.drag_out.as_ref().is_some_and(|d| dropped.iter().all(|p| d.paths.contains(p)));
+            if !dropped.is_empty() && !own {
+                self.transfer(dropped, self.panes[self.active].pane().path.clone(), false, None);
+            }
         }
     }
 
@@ -1676,7 +1725,7 @@ impl App {
         let mut remove: Option<PathBuf> = None;
         let mut reorder: Option<(usize, usize)> = None;
         // Dragged files can be dropped on the places listed here.
-        let dropping = self.file_drag.as_ref().is_some_and(|d| d.live);
+        let dropping = self.collect_drops();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             let a = self.active;
@@ -1690,8 +1739,8 @@ impl App {
                 let id = egui::Id::unique(("favorite", path));
                 let r = side_row(ui, place_glyph(label, path), label, &cur == path, Some(id));
                 rects.push(r.rect);
-                if dropping {
-                    self.drop_zones.push((r.rect.intersect(ui.clip_rect()), path.clone(), Spring::No));
+                if dropping && r.rect.intersects(ui.clip_rect()) {
+                    self.drop_zones.push(DropZone { rect: r.rect.intersect(ui.clip_rect()), folder: Some(path.clone()), spring: Spring::No });
                 }
                 if r.clicked() {
                     out.push(Action::Navigate(a, path.clone()));
@@ -1734,8 +1783,8 @@ impl App {
                     None => d.display().to_string(),
                 };
                 let r = side_row(ui, Glyph::Drive, &label, &cur == d, None);
-                if dropping {
-                    self.drop_zones.push((r.rect.intersect(ui.clip_rect()), d.clone(), Spring::No));
+                if dropping && r.rect.intersects(ui.clip_rect()) {
+                    self.drop_zones.push(DropZone { rect: r.rect.intersect(ui.clip_rect()), folder: Some(d.clone()), spring: Spring::No });
                 }
                 if r.on_hover_text(d.display().to_string()).clicked() {
                     out.push(Action::Navigate(a, d.clone()));
@@ -1746,8 +1795,8 @@ impl App {
                 for r in self.recent.iter().take(8) {
                     let name = r.file_name().map(crate::text::display_name).unwrap_or_else(|| r.display().to_string());
                     let row = side_row(ui, Glyph::Clock, &name, false, None);
-                    if dropping {
-                        self.drop_zones.push((row.rect.intersect(ui.clip_rect()), r.clone(), Spring::No));
+                    if dropping && row.rect.intersects(ui.clip_rect()) {
+                        self.drop_zones.push(DropZone { rect: row.rect.intersect(ui.clip_rect()), folder: Some(r.clone()), spring: Spring::No });
                     }
                     if row.on_hover_text(r.display().to_string()).clicked() {
                         out.push(Action::Navigate(a, r.clone()));
@@ -2143,7 +2192,7 @@ impl eframe::App for App {
                     }
                 });
             } else {
-                self.pane_rects[0] = ui.available_rect_before_wrap();
+                self.record_pane(0, ui.available_rect_before_wrap());
                 self.pane_ui(ui, 0, &mut actions);
             }
         });
@@ -2163,6 +2212,8 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.file_drag_tick(ui, frame);
+        #[cfg(any(windows, test))]
+        self.incoming_tick(ui);
         self.tab_drag_tick(ui);
         if self.drag_out.is_some() {
             self.drag_out_tick(&ctx);
@@ -3119,6 +3170,159 @@ mod tests {
         }
     }
 
+    const EXPLORER: DropOptions = DropOptions { copy_key: false, move_key: false, can_copy: true, can_move: true };
+
+    #[test]
+    fn explorer_uses_the_inactive_pane_without_an_egui_press_and_supports_undo() {
+        let mut t = TwoPanes::new("explorer-pane", &["メモ.txt", "photo.jpg"]);
+        t.app.active = 0;
+        let inbox = t.app.incoming.clone();
+        let sources = vec![t.left.join("メモ.txt"), t.left.join("photo.jpg")];
+        let pane = t.app.pane_rects[1];
+        let pos = Some(pane.center());
+        assert_eq!(inbox.borrow_mut().enter(sources, pos, EXPLORER), OnDrop::Move);
+        let frame = t.draw(vec![], egui::Modifiers::NONE);
+        assert!(text_in(&frame, "Move 2 items to right").is_some());
+        assert!(frame.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == pane && r.stroke.width == 2.0)));
+        assert_eq!(t.app.active, 0);
+        assert!(t.app.drag_out.is_none() && t.app.file_drag.is_none());
+        let ctrl = DropOptions { copy_key: true, ..EXPLORER };
+        assert_eq!(inbox.borrow_mut().update(pos, ctrl, false), OnDrop::Copy);
+        assert!(text_in(&t.draw(vec![], egui::Modifiers::NONE), "Copy 2 items to right").is_some());
+        assert_eq!(TwoPanes::names(&t.left).len(), 2);
+        // Shift at release overrides the last hover. A repeated drop cannot run the transfer twice.
+        let shift = DropOptions { move_key: true, ..EXPLORER };
+        assert_eq!(inbox.borrow_mut().update(pos, shift, true), OnDrop::Move);
+        assert_eq!(inbox.borrow_mut().update(pos, shift, true), OnDrop::Refused);
+        t.settle();
+        assert_eq!(TwoPanes::names(&t.right), ["photo.jpg", "メモ.txt"]);
+        assert!(TwoPanes::names(&t.left).is_empty());
+        t.undo();
+        assert_eq!(TwoPanes::names(&t.left), ["photo.jpg", "メモ.txt"]);
+        assert!(TwoPanes::names(&t.right).is_empty());
+    }
+
+    #[test]
+    fn explorer_fast_drop_uses_the_release_point_including_folder_rows_and_tiles() {
+        let mut t = TwoPanes::new("explorer-fast", &["a.txt", "b.txt"]);
+        let inbox = t.app.incoming.clone();
+        let child = t.right.join("child");
+        std::fs::create_dir(&child).unwrap();
+        t.app.refresh_all();
+        t.settle();
+        for (name, gallery) in [("a.txt", false), ("b.txt", true)] {
+            t.app.panes[1].pane_mut().gallery = gallery;
+            let pos = t.item("child");
+            let ctrl = DropOptions { copy_key: true, ..EXPLORER };
+            // No repaint or DragOver between Enter and Drop. The final point and keys win.
+            inbox.borrow_mut().enter(vec![t.left.join(name)], Some(t.app.pane_rects[1].center()), EXPLORER);
+            assert_eq!(inbox.borrow_mut().update(Some(pos), ctrl, true), OnDrop::Copy);
+            t.settle();
+            assert!(t.left.join(name).exists() && child.join(name).exists());
+            assert_eq!(TwoPanes::names(&t.right), ["child"]);
+        }
+    }
+
+    #[test]
+    fn explorer_drop_on_a_favorite_preserves_both_files_on_cancel() {
+        let mut t = TwoPanes::new("explorer-clash", &["keep.txt"]);
+        t.app.quick = vec![("Incoming files".to_owned(), t.right.clone())];
+        let original = t.left.join("keep.txt");
+        let existing = t.right.join("keep.txt");
+        std::fs::write(&existing, b"original").unwrap();
+        let at = Some(t.item("Incoming files"));
+        let inbox = t.app.incoming.clone();
+        assert_eq!(inbox.borrow_mut().enter(vec![original.clone()], at, EXPLORER), OnDrop::Move);
+        assert_eq!(inbox.borrow_mut().update(at, EXPLORER, true), OnDrop::Move);
+        t.settle();
+        assert!(matches!(&t.app.dialog, Some(Dialog::Clash { job, .. }) if job.mv && job.dest == t.right));
+        t.click("Cancel");
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "keep.txt");
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "original");
+        assert!(t.app.undo.is_empty());
+    }
+
+    #[test]
+    fn explorer_drop_obeys_dpi_and_allowed_operations() {
+        let mut t = TwoPanes::new("explorer-scale", &["a.txt"]);
+        t.app.split_stacked = true;
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 700.0))),
+            focused: false,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+        t.ctx.run_ui(input, |ui| t.app.ui(ui, &mut t.frame)).drop_without_applying_deltas();
+        let point = Some(t.app.pane_rects[1].center() * 1.5);
+        let source = t.left.join("a.txt");
+        let inbox = t.app.incoming.clone();
+        let copy_only = DropOptions { can_move: false, ..EXPLORER };
+        assert_eq!(inbox.borrow_mut().enter(vec![source.clone()], point, copy_only), OnDrop::Copy);
+        let shift = DropOptions { move_key: true, ..copy_only };
+        assert_eq!(inbox.borrow_mut().update(point, shift, false), OnDrop::Refused);
+        assert_eq!(inbox.borrow_mut().update(point, copy_only, true), OnDrop::Copy);
+        t.settle();
+        assert!(source.exists() && t.right.join("a.txt").exists());
+    }
+
+    #[test]
+    fn explorer_hover_opens_folders_and_tabs_and_leave_cancels() {
+        let mut t = TwoPanes::new("explorer-spring", &["a.txt"]);
+        let inbox = t.app.incoming.clone();
+        let sub = t.right.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        t.app.new_tab(1, sub.clone());
+        t.app.switch_tab(1, 0);
+        t.app.refresh_all();
+        t.settle();
+        let pos = t.item("sub");
+        let source = t.left.join("a.txt");
+        inbox.borrow_mut().enter(vec![source.clone()], Some(pos), EXPLORER);
+        inbox.borrow_mut().leave();
+        t.app.spring_after = std::time::Duration::ZERO;
+        t.settle();
+        assert_eq!(t.app.panes[1].pane().path, t.right);
+        assert_eq!(inbox.borrow_mut().update(Some(pos), EXPLORER, true), OnDrop::Refused);
+        inbox.borrow_mut().enter(vec![source.clone()], Some(pos), EXPLORER);
+        t.settle();
+        assert_eq!(t.app.panes[1].pane().path, sub);
+        let tab = t.tab(t.tab_ids(1)[1]).center();
+        inbox.borrow_mut().update(Some(tab), EXPLORER, false);
+        t.settle();
+        assert_eq!(t.app.panes[1].selected, 1);
+        inbox.borrow_mut().leave();
+        let frame = t.draw(vec![], egui::Modifiers::NONE);
+        assert!(text_in(&frame, "Move a.txt to sub").is_none());
+        assert!(source.is_file() && t.app.undo.is_empty());
+    }
+
+    #[test]
+    fn explorer_rejects_invalid_destinations_instead_of_falling_back_to_the_active_folder() {
+        let mut t = TwoPanes::new("explorer-blocked", &["a.txt"]);
+        let inbox = t.app.incoming.clone();
+        let file = t.left.join("a.txt");
+        let left = Some(t.app.pane_rects[0].center());
+        let right = Some(t.app.pane_rects[1].center());
+        let deny = |src: &Path, pos, expected| {
+            let mut inbox = inbox.borrow_mut();
+            assert_eq!(inbox.enter(vec![src.to_owned()], pos, EXPLORER), expected);
+            assert_eq!(inbox.update(pos, EXPLORER, true), expected);
+        };
+        deny(&file, left, OnDrop::Nothing);
+        deny(&file, None, OnDrop::Nothing);
+        deny(&file, Some(egui::Pos2::ZERO), OnDrop::Nothing);
+        deny(&t.right, right, OnDrop::Refused);
+        t.app.start_search(1, "not-found".into());
+        t.settle();
+        deny(&file, right, OnDrop::Refused);
+        t.app.dialog = Some(Dialog::Help);
+        t.settle();
+        deny(&file, left, OnDrop::Refused);
+        t.settle();
+        assert!(file.is_file() && t.app.undo.is_empty());
+        assert!(TwoPanes::names(&t.right).is_empty());
+    }
+
     #[test]
     fn files_dragged_to_the_other_pane_move_there() {
         let mut t = TwoPanes::new("drag-move", &["メモ.txt", "写真.png", "stays.txt"]);
@@ -3251,6 +3455,8 @@ mod tests {
         let handed = t.app.drag_out.as_ref().expect("OS drag");
         assert_eq!(handed.paths, [t.left.join("メモ.txt")]);
         // Back in the window it is the OS's drag: the release here does not move the file.
+        assert_eq!(t.app.incoming.borrow_mut().enter(handed.paths.clone(), Some(over), EXPLORER), OnDrop::Refused);
+        assert_eq!(t.app.incoming.borrow_mut().update(Some(over), EXPLORER, true), OnDrop::Refused);
         t.draw(vec![egui::Event::PointerMoved(over)], egui::Modifiers::NONE);
         t.release(over, egui::Modifiers::NONE);
         assert_eq!(TwoPanes::names(&t.left), ["メモ.txt"]);

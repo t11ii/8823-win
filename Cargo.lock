@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "app8823"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "chrono",
  "eframe",
@@ -79,6 +79,7 @@ dependencies = [
  "trash",
  "unicode-normalization",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winit",
  "winresource",
